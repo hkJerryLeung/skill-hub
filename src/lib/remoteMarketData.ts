@@ -69,14 +69,18 @@ export function parseHuggingFaceRepositoryPage(
   return entries;
 }
 
+const MARKET_HTML_ENTITIES: Record<string, string> = {
+  "&#x27;": "'",
+  "&#x3C;": "<",
+  "&#x26;": "&",
+  "&amp;": "&",
+  "&quot;": '"',
+};
+
 function stripHtml(value: string): string {
   return value
     .replace(/<[^>]+>/g, " ")
-    .replace(/&#x27;/g, "'")
-    .replace(/&#x3C;/g, "<")
-    .replace(/&#x26;/g, "&")
-    .replace(/&amp;/g, "&")
-    .replace(/&quot;/g, '"')
+    .replace(/&#x27;|&#x3C;|&#x26;|&amp;|&quot;/g, (entity) => MARKET_HTML_ENTITIES[entity])
     .replace(/\s+/g, " ")
     .trim();
 }
