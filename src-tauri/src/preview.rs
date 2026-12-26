@@ -1,11 +1,8 @@
 //! Read bounded previews for files in the most recent library inventory.
 //! The WebView never needs a filesystem-wide asset protocol scope.
-use crate::scanner::SkillInfo;
-use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
 
 const TEXT_LIMIT: u64 = 512 * 1024;
 const MEDIA_LIMIT: u64 = 8 * 1024 * 1024;
@@ -16,39 +13,6 @@ const MAX_PATH_BYTES: usize = 1024 * 1024;
 const UNAVAILABLE: &str = "Preview unavailable. Reveal the original in Finder.";
 const TOO_LARGE: &str = "Too large to preview. Reveal the original in Finder.";
 const TOO_MANY: &str = "Too many files to preview. Reveal the folder in Finder.";
-
-#[derive(Default)]
-pub(crate) struct PreviewRoots(Mutex<HashMap<String, PathBuf>>);
-
-impl PreviewRoots {
-    pub(crate) fn replace(&self, skills: &[SkillInfo]) {
-        let roots = skills
-            .iter()
-            .map(|skill| (skill.path.clone(), PathBuf::from(&skill.canonical_path)))
-            .collect();
-        *self.0.lock().unwrap_or_else(|err| err.into_inner()) = roots;
-    }
-
-    fn lookup(&self, skill: &str) -> Result<PathBuf, String> {
-        self.0
-            .lock()
-            .map_err(|_| UNAVAILABLE)?
-            .get(skill)
-            .cloned()
-            .ok_or_else(|| UNAVAILABLE.to_string())
-    }
-
-    pub(crate) async fn inspect<T: Send + 'static>(
-        &self,
-        skill: String,
-        read: impl FnOnce(&Path, &Path) -> Result<T, String> + Send + 'static,
-    ) -> Result<T, String> {
-        let expected = self.lookup(&skill)?;
-        tauri::async_runtime::spawn_blocking(move || read(skill.as_ref(), &expected))
-            .await
-            .map_err(|error| error.to_string())?
-    }
-}
 
 fn checked_root(skill_path: &Path, expected: &Path) -> Result<PathBuf, String> {
     let root = fs::canonicalize(skill_path).map_err(|_| UNAVAILABLE)?;

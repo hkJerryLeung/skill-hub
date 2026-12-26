@@ -1,12 +1,12 @@
 //! Keep blocking filesystem work off the window thread. Scans can repair
 //! links, so scans and commands that change the library must run in order.
-use crate::preview::PreviewRoots;
+use crate::inventory::Inventory;
 use std::sync::Arc;
 use tauri::async_runtime::{spawn_blocking, Mutex};
 
 #[cfg_attr(not(test), derive(Default))]
 pub(crate) struct Library {
-    pub previews: Arc<PreviewRoots>,
+    pub inventory: Arc<Inventory>,
     changes: Arc<Mutex<()>>,
     #[cfg(test)]
     home: Option<std::path::PathBuf>,
@@ -16,7 +16,7 @@ pub(crate) struct Library {
 impl Default for Library {
     fn default() -> Self {
         Self {
-            previews: Arc::default(),
+            inventory: Arc::default(),
             changes: Arc::default(),
             home: crate::settings::home_dir(),
         }
@@ -24,6 +24,20 @@ impl Default for Library {
 }
 
 impl Library {
+    pub(crate) async fn change(
+        &self,
+        path: String,
+        agent: Option<&'static str>,
+        operation: impl FnOnce(&str) -> Result<String, String> + Send + 'static,
+    ) -> Result<String, String> {
+        let inventory = self.inventory.clone();
+        self.run(move || {
+            inventory.require(&path, agent)?;
+            operation(&path)
+        })
+        .await
+    }
+
     pub(crate) async fn run<T: Send + 'static>(
         &self,
         operation: impl FnOnce() -> Result<T, String> + Send + 'static,

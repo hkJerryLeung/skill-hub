@@ -1,6 +1,7 @@
 mod archive;
 mod categorizer;
 mod detached;
+mod inventory;
 mod library;
 pub mod local_scout;
 mod market;
@@ -26,7 +27,7 @@ fn focus_main_window<R: Runtime>(app: &tauri::AppHandle<R>) {
 
 #[tauri::command]
 async fn scan_skills(library: State<'_, Library>) -> Result<Vec<SkillInfo>, String> {
-    let roots = library.previews.clone();
+    let roots = library.inventory.clone();
     // Automatic registration repair is a write, even during a scan.
     library
         .run(move || {
@@ -44,7 +45,7 @@ async fn read_skill_preview(
     library: State<'_, Library>,
 ) -> Result<tauri::ipc::Response, String> {
     library
-        .previews
+        .inventory
         .inspect(skill_path, move |skill, expected| {
             preview::read(skill, expected, relative_path.as_ref()).map(tauri::ipc::Response::new)
         })
@@ -56,7 +57,10 @@ async fn read_skill_content(
     skill_path: String,
     library: State<'_, Library>,
 ) -> Result<String, String> {
-    library.previews.inspect(skill_path, preview::content).await
+    library
+        .inventory
+        .inspect(skill_path, preview::content)
+        .await
 }
 
 #[tauri::command]
@@ -64,7 +68,7 @@ async fn list_skill_files(
     skill_path: String,
     library: State<'_, Library>,
 ) -> Result<Vec<String>, String> {
-    library.previews.inspect(skill_path, preview::files).await
+    library.inventory.inspect(skill_path, preview::files).await
 }
 
 #[tauri::command]
@@ -152,7 +156,9 @@ async fn install_skill(
     target_agent: String,
 ) -> Result<String, String> {
     library
-        .run(move || scanner::install_skill(&source_path, &target_agent))
+        .change(source_path, None, move |path| {
+            scanner::install_skill(path, &target_agent)
+        })
         .await
 }
 
@@ -163,7 +169,9 @@ async fn install_skill_to_shared_category(
     category_slug: String,
 ) -> Result<String, String> {
     library
-        .run(move || scanner::install_skill_to_shared_category(&source_path, &category_slug))
+        .change(source_path, None, move |path| {
+            scanner::install_skill_to_shared_category(path, &category_slug)
+        })
         .await
 }
 
@@ -195,7 +203,16 @@ async fn uninstall_skill(
     skill_path: String,
 ) -> Result<String, String> {
     library
-        .run(move || scanner::uninstall_skill(&skill_path))
+        .change(skill_path, Some("Bin"), |path| {
+            let settings = settings::load_settings()?;
+            if std::path::Path::new(path).parent() != Some(std::path::Path::new(&settings.bin_path))
+            {
+                return Err(
+                    "The Bin location changed. Refresh the library before deleting.".into(),
+                );
+            }
+            scanner::uninstall_skill(path)
+        })
         .await
 }
 
@@ -205,7 +222,7 @@ async fn move_skill_to_bin(
     skill_path: String,
 ) -> Result<String, String> {
     library
-        .run(move || scanner::move_skill_to_bin(&skill_path))
+        .change(skill_path, None, scanner::move_skill_to_bin)
         .await
 }
 
@@ -215,8 +232,13 @@ async fn batch_migrate_skills(
     skills: Vec<SkillInfo>,
     target_agent: String,
 ) -> Result<scanner::MigrationReport, String> {
+    let inventory = library.inventory.clone();
     library
-        .run(move || scanner::batch_migrate_skills(skills, &target_agent))
+        .run(move || {
+            scanner::batch_migrate_skills(skills, &target_agent, |row| {
+                inventory.require(&row.path, Some(&row.agent))
+            })
+        })
         .await
 }
 
@@ -227,7 +249,9 @@ async fn move_shared_skill_to_category(
     category_slug: String,
 ) -> Result<String, String> {
     library
-        .run(move || scanner::move_shared_skill_to_category(&skill_path, &category_slug))
+        .change(skill_path, Some("Shared Library"), move |path| {
+            scanner::move_shared_skill_to_category(path, &category_slug)
+        })
         .await
 }
 
@@ -236,8 +260,14 @@ async fn auto_categorize_shared_skills(
     library: State<'_, Library>,
     skill_paths: Vec<String>,
 ) -> Result<scanner::ClassificationReport, String> {
+    let inventory = library.inventory.clone();
     library
-        .run(move || scanner::auto_categorize_shared_skills(skill_paths))
+        .run(move || {
+            for path in &skill_paths {
+                inventory.require(path, Some("Shared Library"))?;
+            }
+            scanner::auto_categorize_shared_skills(skill_paths)
+        })
         .await
 }
 

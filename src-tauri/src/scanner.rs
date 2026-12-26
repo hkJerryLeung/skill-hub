@@ -2283,6 +2283,7 @@ pub struct MigrationReport {
 pub fn batch_migrate_skills(
     skills: Vec<SkillInfo>,
     target_agent: &str,
+    check: impl Fn(&SkillInfo) -> Result<(), String>,
 ) -> Result<MigrationReport, String> {
     settings::load_settings()?;
     let mut report = MigrationReport::default();
@@ -2291,7 +2292,7 @@ pub fn batch_migrate_skills(
         let source_path = Path::new(&skill.path);
         let result = if !source_path.exists() && !source_path.is_symlink() {
             Err("Skill not found".to_string())
-        } else if let Err(error) = require_current_skill(source_path) {
+        } else if let Err(error) = check(&skill).and_then(|_| require_current_skill(source_path)) {
             Err(error)
         } else if skill.agent == BIN_AGENT_NAME {
             if target_agent == "Shared Library" {
@@ -2367,6 +2368,15 @@ mod tests {
                 });
             }
         });
+    }
+
+    // Pure scanner tests supply trusted synthetic rows. The command test
+    // exercises inventory checks through the real IPC boundary.
+    fn batch_migrate_skills(
+        skills: Vec<SkillInfo>,
+        agent: &str,
+    ) -> Result<MigrationReport, String> {
+        super::batch_migrate_skills(skills, agent, |_| Ok(()))
     }
 
     fn create_skill(path: &Path) {
@@ -2483,6 +2493,7 @@ mod tests {
                     crate::read_skill_content,
                     crate::list_skill_files,
                     crate::move_skill_to_bin,
+                    crate::uninstall_skill,
                     crate::batch_migrate_skills
                 ])
                 .build(mock_context(noop_assets()))
@@ -2554,7 +2565,28 @@ mod tests {
             assert!(preview().is_err());
             assert!(detail("read_skill_content").is_err());
             assert!(detail("list_skill_files").is_err());
+            assert!(detail("move_skill_to_bin").is_err());
             invoke("scan_skills", serde_json::json!({})).unwrap();
+            assert!(
+                detail("uninstall_skill").is_err(),
+                "only the Bin supports permanent removal"
+            );
+            assert!(invoke(
+                "move_skill_to_bin",
+                serde_json::json!({"skillPath": unrelated})
+            )
+            .is_err());
+            assert!(unrelated.join("SKILL.md").is_file());
+            let previous = home.join("previous");
+            fs::rename(&skill, &previous).unwrap();
+            create_skill(&skill);
+            assert!(
+                detail("move_skill_to_bin").is_err(),
+                "the same name now points to a different folder"
+            );
+            assert!(skill.join("SKILL.md").exists());
+            fs::rename(&skill, home.join("new-edition")).unwrap();
+            fs::rename(&previous, &skill).unwrap();
             invoke("move_skill_to_bin", serde_json::json!({"skillPath": skill})).unwrap();
             assert!(!skill.exists());
             assert!(preview().is_err());
@@ -2565,18 +2597,47 @@ mod tests {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].agent, "Bin");
             let bin_path = rows[0].path.clone();
+            let mut unavailable = rows[0].clone();
+            unavailable.path = unrelated.to_string_lossy().into_owned();
             let report: serde_json::Value = invoke(
                 "batch_migrate_skills",
                 serde_json::json!({
-                    "skills": rows, "targetAgent": "Codex"
+                    "skills": [unavailable, rows[0]], "targetAgent": "Codex"
                 }),
             )
             .unwrap()
             .deserialize()
             .unwrap();
             assert_eq!(report["succeeded"], serde_json::json!([bin_path]));
-            assert_eq!(report["failures"], serde_json::json!([]));
+            assert_eq!(report["failures"].as_array().unwrap().len(), 1);
+            assert_eq!(report["failures"][0]["path"], serde_json::json!(unrelated));
+            assert!(unrelated.join("SKILL.md").is_file());
             assert_eq!(fs::read(skill.join("image.png")).unwrap(), payload);
+            invoke("scan_skills", serde_json::json!({})).unwrap();
+            detail("move_skill_to_bin").unwrap();
+            let rows: Vec<SkillInfo> = invoke("scan_skills", serde_json::json!({}))
+                .unwrap()
+                .deserialize()
+                .unwrap();
+            let bin = PathBuf::from(&rows[0].path);
+            let delete = || invoke("uninstall_skill", serde_json::json!({"skillPath": bin}));
+            fs::rename(&bin, home.join("old-bin")).unwrap();
+            create_skill(&bin);
+            assert!(delete().is_err());
+            assert!(bin.join("SKILL.md").is_file());
+            invoke("scan_skills", serde_json::json!({})).unwrap();
+            let original_settings = settings::load_settings().unwrap();
+            settings::save_settings(&AppSettings {
+                bin_path: home.join("other-bin").to_string_lossy().into_owned(),
+                ..original_settings.clone()
+            })
+            .unwrap();
+            assert!(delete().is_err());
+            assert!(bin.join("SKILL.md").is_file());
+            settings::save_settings(&original_settings).unwrap();
+            delete().unwrap();
+            assert!(!bin.exists());
+            assert!(home.join("old-bin/image.png").is_file());
         });
     }
 
