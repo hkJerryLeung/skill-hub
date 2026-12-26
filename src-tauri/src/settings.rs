@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const APP_CONFIG_DIR_NAME: &str = "skill-gate";
 const LEGACY_APP_CONFIG_DIR_NAME: &str = "skill-hub";
@@ -153,6 +155,47 @@ fn ensure_parent_dir(path: &Path) -> Result<(), String> {
     })
 }
 
+/// A reader must see either the previous document or the complete new one.
+/// Keep local preferences (including the optional API key) private on disk.
+pub(crate) fn save_private_json(path: &Path, data: &impl Serialize) -> Result<(), String> {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let bytes = serde_json::to_vec_pretty(data)
+        .map_err(|error| format!("Failed to serialize local preferences: {error}"))?;
+    let target = if path.is_symlink() {
+        fs::canonicalize(path)
+            .map_err(|err| format!("Cannot resolve '{}': {err}", path.display()))?
+    } else {
+        path.to_path_buf()
+    };
+    ensure_parent_dir(&target)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let (temp, mut file) = loop {
+        let temp = target.with_file_name(format!(
+            ".skill-gate-{}-{}.tmp",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        match options.open(&temp) {
+            Ok(file) => break (temp, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("Cannot stage '{}': {error}", path.display())),
+        }
+    };
+    let written = file.write_all(&bytes);
+    drop(file);
+    if let Err(error) = written.and_then(|()| fs::rename(&temp, &target)) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("Failed to save '{}': {error}", path.display()));
+    }
+    Ok(())
+}
+
 fn expand_home_prefix(value: &str) -> Result<PathBuf, String> {
     if value == "~" {
         return dirs::home_dir().ok_or_else(|| String::from("Failed to resolve home directory"));
@@ -229,12 +272,7 @@ pub(crate) fn save_settings_to_path(
         normalize_shared_library_path(&normalized.shared_library_path)?;
     normalized.bin_path = normalize_bin_path(&normalized.bin_path)?;
 
-    ensure_parent_dir(path)?;
-    let content = serde_json::to_string_pretty(&normalized)
-        .map_err(|error| format!("Failed to serialize settings: {}", error))?;
-
-    fs::write(path, content)
-        .map_err(|error| format!("Failed to write settings '{}': {}", path.display(), error))?;
+    save_private_json(path, &normalized)?;
 
     Ok(normalized)
 }
@@ -275,17 +313,7 @@ pub(crate) fn save_browser_session_state_to_path(
     path: &Path,
     state: &BrowserSessionState,
 ) -> Result<(), String> {
-    ensure_parent_dir(path)?;
-    let content = serde_json::to_string_pretty(state)
-        .map_err(|error| format!("Failed to serialize session state: {}", error))?;
-
-    fs::write(path, content).map_err(|error| {
-        format!(
-            "Failed to write session state '{}': {}",
-            path.display(),
-            error
-        )
-    })
+    save_private_json(path, state)
 }
 
 pub(crate) fn save_browser_session_state(state: &BrowserSessionState) -> Result<(), String> {
@@ -322,6 +350,61 @@ mod tests {
     #[test]
     fn default_settings_use_dark_theme() {
         assert_eq!(AppSettings::default().theme_mode, ThemeMode::Dark);
+    }
+
+    #[test]
+    fn failed_replacement_cleans_only_the_staged_file() {
+        let dir = temp_dir("failed-write");
+        let target = dir.join("existing");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("keep"), "fixture").unwrap();
+        assert!(super::save_private_json(&target, &vec![1, 2]).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(fs::read_to_string(target.join("keep")).unwrap(), "fixture");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn private_settings_keep_an_existing_symbolic_link() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = temp_dir("link");
+        let target = dir.join("target.json");
+        let alias = dir.join("settings.json");
+        fs::write(&target, "{}").unwrap();
+        symlink(&target, &alias).unwrap();
+        let expected = save_settings_to_path(&alias, &AppSettings::default()).unwrap();
+        assert!(alias.is_symlink());
+        assert_eq!(load_settings_from_path(&target).unwrap(), expected);
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_session_saves_never_leave_a_partial_document() {
+        let dir = temp_dir("session");
+        let path = dir.join("session.json");
+        std::thread::scope(|scope| {
+            for index in 1..=12 {
+                let path = &path;
+                scope.spawn(move || {
+                    let state = super::BrowserSessionState {
+                        search: "搜尋".repeat(index * 512),
+                        ..Default::default()
+                    };
+                    super::save_browser_session_state_to_path(path, &state).unwrap();
+                    let read = super::load_browser_session_state_from_path(path).unwrap();
+                    assert!(!read.search.is_empty());
+                    assert_eq!(read.search.chars().count() % 1024, 0);
+                });
+            }
+        });
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
