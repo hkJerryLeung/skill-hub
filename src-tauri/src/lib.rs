@@ -5,6 +5,7 @@ mod market;
 mod preview;
 mod scanner;
 mod settings;
+mod transfer;
 
 use local_scout::{LocalSkillModel, SkillScoutRequest, SkillScoutResponse};
 use market::RemoteMarketEntry;

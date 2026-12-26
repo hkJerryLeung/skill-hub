@@ -1,6 +1,7 @@
 use crate::categorizer;
 use crate::detached::DetachedLinks;
 use crate::settings;
+use crate::transfer::{self, copy_dir_recursive, replace_entry};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -400,26 +401,39 @@ fn read_skill_metadata(skill_dir: &Path) -> SkillFrontmatter {
     metadata
 }
 
-fn legacy_copy_temp_path(link_path: &Path) -> PathBuf {
-    let parent = link_path.parent().unwrap_or_else(|| Path::new("."));
-    let skill_name = link_path.file_name().unwrap_or_default().to_string_lossy();
+fn file_contents_match(left: &Path, right: &Path) -> Result<bool, String> {
+    use std::io::Read;
 
-    for attempt in 0..1000 {
-        let candidate = parent.join(format!(".{}.skill-gate-migrate-{}", skill_name, attempt));
-        if !candidate.exists() && !candidate.is_symlink() {
-            return candidate;
+    fn compare(left: &mut fs::File, right: &mut fs::File) -> std::io::Result<bool> {
+        let mut remaining = left.metadata()?.len();
+        if right.metadata()?.len() != remaining {
+            return Ok(false);
         }
+        let mut a = [0_u8; 64 * 1024];
+        let mut b = [0_u8; 64 * 1024];
+        while remaining > 0 {
+            let count = remaining.min(a.len() as u64) as usize;
+            left.read_exact(&mut a[..count])?;
+            right.read_exact(&mut b[..count])?;
+            if a[..count] != b[..count] {
+                return Ok(false);
+            }
+            remaining -= count as u64;
+        }
+        // A growing file is no longer the copy that was inspected.
+        Ok(left.read(&mut a[..1])? == 0 && right.read(&mut b[..1])? == 0)
     }
 
-    parent.join(format!(".{}.skill-gate-migrate", skill_name))
-}
-
-fn file_contents_match(left: &Path, right: &Path) -> Result<bool, String> {
-    let left_bytes =
-        fs::read(left).map_err(|e| format!("Failed to read '{}': {}", left.display(), e))?;
-    let right_bytes =
-        fs::read(right).map_err(|e| format!("Failed to read '{}': {}", right.display(), e))?;
-    Ok(left_bytes == right_bytes)
+    let open = |path: &Path| {
+        fs::File::open(path).map_err(|e| format!("Cannot open '{}': {e}", path.display()))
+    };
+    compare(&mut open(left)?, &mut open(right)?).map_err(|e| {
+        format!(
+            "Cannot compare '{}' and '{}': {e}",
+            left.display(),
+            right.display()
+        )
+    })
 }
 
 fn directories_match(left: &Path, right: &Path) -> Result<bool, String> {
@@ -427,17 +441,14 @@ fn directories_match(left: &Path, right: &Path) -> Result<bool, String> {
         return Ok(false);
     }
 
-    let read_entries = |path: &Path| -> Result<BTreeMap<String, PathBuf>, String> {
+    let read_entries = |path: &Path| -> Result<BTreeMap<std::ffi::OsString, PathBuf>, String> {
         let mut entries = BTreeMap::new();
         for entry in fs::read_dir(path)
             .map_err(|e| format!("Failed to read directory '{}': {}", path.display(), e))?
         {
             let entry = entry
                 .map_err(|e| format!("Failed to read entry in '{}': {}", path.display(), e))?;
-            entries.insert(
-                entry.file_name().to_string_lossy().to_string(),
-                entry.path(),
-            );
+            entries.insert(entry.file_name(), entry.path());
         }
         Ok(entries)
     };
@@ -486,8 +497,41 @@ fn magpie_library_path(path: &Path) -> bool {
 }
 
 fn managed_registration(link: &Path, canonical: &Path) -> bool {
-    magpie_library_path(canonical)
+    magpie_library_path(link)
+        || magpie_library_path(canonical)
         || fs::read_link(link).is_ok_and(|target| magpie_library_path(&target))
+}
+
+/// Resolve an existing parent as well as the final component. A folder
+/// configured as a destination may itself be a link, or not yet exist.
+fn managed_location(path: &Path) -> bool {
+    if magpie_library_path(path) {
+        return true;
+    }
+    for ancestor in path.ancestors() {
+        if let Ok(actual) = fs::canonicalize(ancestor) {
+            if magpie_library_path(&actual) {
+                return true;
+            }
+            if !ancestor.is_symlink() {
+                return false;
+            }
+        }
+        if fs::read_link(ancestor).is_ok_and(|target| magpie_library_path(&target)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn require_unmanaged(path: &Path) -> Result<(), String> {
+    if managed_location(path) {
+        return Err(format!(
+            "Managed by Magpie. Change this registration in Magpie: {}",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 fn scanner_artifact(path: &Path) -> bool {
@@ -534,15 +578,16 @@ fn relink_shared_skill_to_external_source(
     shared_skill_path: &Path,
     external_source: &Path,
 ) -> Result<(), String> {
-    fs::remove_dir_all(shared_skill_path).map_err(|e| {
-        format!(
-            "Failed to remove copied shared skill '{}': {}",
-            shared_skill_path.display(),
-            e
-        )
-    })?;
-    create_directory_symlink(external_source, shared_skill_path)?;
-    Ok(())
+    replace_entry(shared_skill_path, None, |ready| {
+        create_directory_symlink(external_source, ready)?;
+        if !ready.is_dir() || !ready.join("SKILL.md").is_file() {
+            return Err(format!(
+                "External skill is unavailable: {}",
+                external_source.display()
+            ));
+        }
+        Ok(())
+    })
 }
 
 fn repair_shared_library_sources_from_agent_symlinks(
@@ -589,40 +634,23 @@ fn migrate_legacy_symlink_to_local_copy(
         Err(_) => return Ok(false),
     };
 
-    if managed_registration(link_path, &canonical_target)
-        || is_path_in_shared_library(&canonical_target, shared_root)
+    if is_path_in_shared_library(&canonical_target, shared_root)
         || shared_targets.contains(&canonical_target)
+        || managed_registration(link_path, &canonical_target)
+        || managed_location(link_path)
         || !canonical_target.is_dir()
     {
         return Ok(false);
     }
 
-    let temp_copy = legacy_copy_temp_path(link_path);
-    copy_dir_recursive(&canonical_target, &temp_copy).map_err(|e| {
-        format!(
-            "Failed to copy legacy symlink target '{}': {}",
-            canonical_target.display(),
-            e
-        )
+    replace_entry(link_path, None, |ready| {
+        copy_dir_recursive(&canonical_target, ready).map_err(|err| {
+            format!(
+                "Cannot copy legacy skill '{}': {err}",
+                canonical_target.display()
+            )
+        })
     })?;
-
-    fs::remove_file(link_path).map_err(|e| {
-        format!(
-            "Failed to remove legacy symlink '{}': {}",
-            link_path.display(),
-            e
-        )
-    })?;
-
-    if let Err(rename_err) = fs::rename(&temp_copy, link_path) {
-        let _ = fs::remove_dir_all(&temp_copy);
-        return Err(format!(
-            "Failed to replace legacy symlink '{}' with local copy: {}",
-            link_path.display(),
-            rename_err
-        ));
-    }
-
     Ok(true)
 }
 
@@ -643,12 +671,14 @@ fn normalize_legacy_agent_symlinks(
         if shared_targets.contains(Path::new(&skill.canonical_path)) {
             continue;
         }
-        if migrate_legacy_symlink_to_local_copy(
+        match migrate_legacy_symlink_to_local_copy(
             Path::new(&skill.path),
             shared_root,
             &shared_targets,
-        )? {
-            migrated += 1;
+        ) {
+            Ok(true) => migrated += 1,
+            Ok(false) => {}
+            Err(error) => eprintln!("Keeping legacy registration '{}': {error}", skill.path),
         }
     }
     Ok(migrated)
@@ -1075,7 +1105,7 @@ fn create_shared_skill_link(
     create_directory_symlink(shared_skill_path, &dest)
 }
 
-fn local_conflict_backup_path(dest: &Path) -> PathBuf {
+fn local_conflict_backup_path(dest: &Path) -> Result<PathBuf, String> {
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     let skill_name = dest.file_name().unwrap_or_default().to_string_lossy();
 
@@ -1084,25 +1114,14 @@ fn local_conflict_backup_path(dest: &Path) -> PathBuf {
             "{}.skill-gate-local-backup-{}",
             skill_name, attempt
         ));
-        if !candidate.exists() && !candidate.is_symlink() {
-            return candidate;
+        match transfer::vacant(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.to_string()),
         }
     }
 
-    parent.join(format!("{}.skill-gate-local-backup", skill_name))
-}
-
-fn backup_local_conflict(dest: &Path) -> Result<PathBuf, String> {
-    let backup_path = local_conflict_backup_path(dest);
-    fs::rename(dest, &backup_path).map_err(|e| {
-        format!(
-            "Failed to back up conflicting local skill '{}' to '{}': {}",
-            dest.display(),
-            backup_path.display(),
-            e
-        )
-    })?;
-    Ok(backup_path)
+    Err(format!("No free backup name for '{}'", dest.display()))
 }
 
 fn merge_shared_sync_summary(summary: &mut SharedSyncSummary, next: SharedSyncSummary) {
@@ -1136,8 +1155,18 @@ fn sync_to_configured_agents(
     only_target: Option<&str>,
     local_conflict_strategy: LocalConflictStrategy,
 ) -> Result<SharedSyncSummary, String> {
-    let shared_canonical =
-        fs::canonicalize(shared_skill_path).unwrap_or_else(|_| shared_skill_path.to_path_buf());
+    let shared_canonical = fs::canonicalize(shared_skill_path).map_err(|err| {
+        format!(
+            "Cannot resolve shared skill '{}': {err}",
+            shared_skill_path.display()
+        )
+    })?;
+    if !shared_canonical.is_dir() {
+        return Err(format!(
+            "Unavailable shared skill: {}",
+            shared_skill_path.display()
+        ));
+    }
     let mut summary = SharedSyncSummary::default();
     let root = configs
         .iter()
@@ -1158,9 +1187,7 @@ fn sync_to_configured_agents(
         if removed && only_target.is_none() {
             continue;
         }
-        if target.skills_path.is_symlink()
-            && fs::canonicalize(&target.skills_path).is_ok_and(|path| magpie_library_path(&path))
-        {
+        if managed_location(&target.skills_path) {
             summary.skipped_conflicts.push(target.name.to_string());
             continue;
         }
@@ -1171,14 +1198,18 @@ fn sync_to_configured_agents(
                 summary.already_linked += 1;
                 continue;
             }
-            if managed_registration(&dest, &target_path) {
+            // A legacy import may have failed (for instance, an offline
+            // nested link). Leave its working external registration alone.
+            if managed_registration(&dest, &target_path)
+                || (target_path.is_dir()
+                    && !is_path_in_shared_library(&target_path, &root.skills_path))
+            {
                 summary.skipped_conflicts.push(target.name.to_string());
                 continue;
             }
-            fs::remove_file(&dest).map_err(|e| {
-                format!("Failed to remove stale symlink '{}': {}", dest.display(), e)
+            replace_entry(&dest, None, |ready| {
+                create_directory_symlink(shared_skill_path, ready)
             })?;
-            create_shared_skill_link(shared_skill_path, target, skill_name)?;
             summary.linked += 1;
             continue;
         }
@@ -1190,8 +1221,10 @@ fn sync_to_configured_agents(
                     continue;
                 }
                 LocalConflictStrategy::BackupAndReplace => {
-                    backup_local_conflict(&dest)?;
-                    create_shared_skill_link(shared_skill_path, target, skill_name)?;
+                    let backup = local_conflict_backup_path(&dest)?;
+                    replace_entry(&dest, Some(&backup), |ready| {
+                        create_directory_symlink(shared_skill_path, ready)
+                    })?;
                     summary.linked += 1;
                     summary.backed_up_conflicts += 1;
                     continue;
@@ -1273,6 +1306,7 @@ fn ensure_skill_in_shared_library(
     skill_name: &str,
     category: Option<&str>,
 ) -> Result<PathBuf, String> {
+    require_unmanaged(source_path)?;
     let shared_root = get_shared_library_root()?;
     let canonical_source = fs::canonicalize(source_path).map_err(|e| {
         format!(
@@ -1291,6 +1325,7 @@ fn ensure_skill_in_shared_library(
         None => shared_root.clone(),
     };
 
+    require_unmanaged(&target_dir)?;
     fs::create_dir_all(&target_dir)
         .map_err(|e| format!("Failed to create shared library directory: {}", e))?;
 
@@ -1302,18 +1337,9 @@ fn ensure_skill_in_shared_library(
         ));
     }
 
-    if let Err(rename_err) = fs::rename(&canonical_source, &dest_path) {
-        copy_dir_recursive(&canonical_source, &dest_path).map_err(|copy_err| {
-            format!(
-                "Failed to move skill: {}; fallback copy failed: {}",
-                rename_err, copy_err
-            )
-        })?;
-        fs::remove_dir_all(&canonical_source)
-            .map_err(|e| format!("Failed to remove original directory after copy: {}", e))?;
-    }
-
-    create_directory_symlink(&dest_path, &canonical_source)?;
+    transfer::share_directory(&canonical_source, &dest_path, |ready| {
+        create_directory_symlink(&dest_path, ready)
+    })?;
     Ok(dest_path)
 }
 
@@ -1376,95 +1402,49 @@ fn move_shared_skill_to_agent_local(
         .to_string_lossy()
         .to_string();
 
-    // Resolve through symlinks for the actual move operation
-    let resolved_source =
-        fs::canonicalize(shared_skill_path).unwrap_or_else(|_| shared_skill_path.to_path_buf());
-
-    if !target.skills_path.exists() {
-        fs::create_dir_all(&target.skills_path)
-            .map_err(|e| format!("Failed to create target dir: {}", e))?;
+    require_unmanaged(shared_skill_path)?;
+    require_unmanaged(&target.skills_path)?;
+    let resolved_source = fs::canonicalize(shared_skill_path)
+        .map_err(|err| format!("Cannot resolve shared skill: {err}"))?;
+    if !resolved_source.is_dir() {
+        return Err("The shared skill must be a directory".to_string());
     }
-
     let dest_path = target.skills_path.join(&skill_name);
-    let shared_canonical = resolved_source.to_string_lossy().to_string();
-    let linked_paths = scan_all_skills_raw()
-        .into_iter()
-        .filter(|skill| skill.is_symlink && skill.canonical_path == shared_canonical)
-        .map(|skill| skill.path)
-        .collect::<Vec<_>>();
-
-    if dest_path.exists() || dest_path.is_symlink() {
-        let is_shared_link = dest_path.is_symlink()
-            && fs::canonicalize(&dest_path)
-                .map(|path| path == resolved_source)
-                .unwrap_or(false);
-
-        if is_shared_link {
-            fs::remove_file(&dest_path).map_err(|e| {
-                format!(
-                    "Failed to remove target symlink '{}': {}",
-                    dest_path.display(),
-                    e
-                )
-            })?;
-        } else {
+    let other_links = linked_agent_symlinks(&resolved_source, &dest_path)?;
+    let target_is_link = dest_path.is_symlink();
+    if target_is_link {
+        require_unmanaged(&dest_path)?;
+        if fs::canonicalize(&dest_path).as_ref().ok() != Some(&resolved_source) {
             return Err(format!(
-                "Skill '{}' already exists in {}",
-                skill_name, target_agent
+                "Skill '{skill_name}' already exists in {target_agent}"
             ));
         }
-    }
-
-    // If the source in SharedSkills is itself a symlink, remove it and copy
-    // the resolved content to the destination (making it a true local copy).
-    if shared_skill_path.is_symlink() {
-        // Copy resolved content to destination
-        if resolved_source.is_dir() {
-            copy_dir_recursive(&resolved_source, &dest_path)
-                .map_err(|e| format!("Failed to copy shared skill to {}: {}", target_agent, e))?;
-        } else {
-            fs::copy(&resolved_source, &dest_path)
-                .map_err(|e| format!("Failed to copy shared skill to {}: {}", target_agent, e))?;
-        }
-        // Remove the symlink from shared library
-        fs::remove_file(shared_skill_path).map_err(|e| {
-            format!(
-                "Failed to remove shared symlink '{}': {}",
-                shared_skill_path.display(),
-                e
-            )
-        })?;
     } else {
-        // Source is a real directory — move it
-        if let Err(rename_err) = fs::rename(shared_skill_path, &dest_path) {
-            copy_dir_recursive(shared_skill_path, &dest_path).map_err(|copy_err| {
-                format!(
-                    "Failed to move shared skill: {}; fallback copy failed: {}",
-                    rename_err, copy_err
-                )
-            })?;
-            fs::remove_dir_all(shared_skill_path)
-                .map_err(|e| format!("Failed to remove shared source after copy: {}", e))?;
-        }
+        transfer::vacant(&dest_path).map_err(|err| err.to_string())?;
     }
+    fs::create_dir_all(&target.skills_path)
+        .map_err(|err| format!("Failed to create target directory: {err}"))?;
 
-    for linked_path in linked_paths {
-        let linked = Path::new(&linked_path);
-        if linked == dest_path {
-            continue;
+    if shared_skill_path.is_symlink() {
+        // Detach the registration, not the external source. Keep both links
+        // valid until the complete copy is ready, even for a large tree.
+        let expected = fs::read_link(shared_skill_path).map_err(|err| err.to_string())?;
+        let copy = |dest: &Path| {
+            copy_dir_recursive(&resolved_source, dest)
+                .map_err(|err| format!("Cannot copy shared skill to {target_agent}: {err}"))
+        };
+        if target_is_link {
+            replace_entry(&dest_path, None, copy)?;
+        } else {
+            copy(&dest_path)?;
         }
-
-        if linked.is_symlink() {
-            fs::remove_file(linked).map_err(|e| {
-                format!(
-                    "Failed to remove linked symlink '{}': {}",
-                    linked.display(),
-                    e
-                )
-            })?;
-        }
+        transfer::remove_link(shared_skill_path, &expected)?;
+    } else if target_is_link {
+        transfer::detach_directory(shared_skill_path, &dest_path)?;
+    } else {
+        transfer::move_directory(shared_skill_path, &dest_path)?;
     }
-
+    remove_unchanged_links(other_links)?;
     remove_empty_shared_parent_dir(shared_skill_path, &shared_root);
 
     Ok(format!(
@@ -1482,6 +1462,8 @@ pub fn install_skill(source_path: &str, target_agent: &str) -> Result<String, St
         .ok_or_else(|| format!("Unknown agent: {}", target_agent))?;
 
     let source = Path::new(source_path);
+    require_unmanaged(source)?;
+    require_unmanaged(&target.skills_path)?;
     let skill_name = source
         .file_name()
         .ok_or("Invalid source path")?
@@ -1585,6 +1567,7 @@ fn move_shared_skill_to_category_with_assignment(
 
     let shared_root = get_shared_library_root()?;
     let current_path = Path::new(skill_path);
+    require_unmanaged(current_path)?;
     let canonical_current_path = fs::canonicalize(current_path).map_err(|error| {
         format!(
             "Failed to resolve shared skill '{}': {}",
@@ -1608,6 +1591,7 @@ fn move_shared_skill_to_category_with_assignment(
     let target_dir = shared_root.join(category_slug);
     let dest_path = target_dir.join(&skill_name);
 
+    require_unmanaged(&target_dir)?;
     fs::create_dir_all(&target_dir)
         .map_err(|error| format!("Failed to create shared category dir: {}", error))?;
 
@@ -1621,18 +1605,7 @@ fn move_shared_skill_to_category_with_assignment(
             ));
         }
 
-        if let Err(rename_err) = fs::rename(&canonical_current_path, &dest_path) {
-            copy_dir_recursive(&canonical_current_path, &dest_path).map_err(|copy_err| {
-                format!(
-                    "Failed to move shared skill: {}; fallback copy failed: {}",
-                    rename_err, copy_err
-                )
-            })?;
-            fs::remove_dir_all(&canonical_current_path).map_err(|error| {
-                format!("Failed to remove old shared source after copy: {}", error)
-            })?;
-        }
-
+        transfer::move_directory(&canonical_current_path, &dest_path)?;
         remove_empty_shared_parent_dir(&canonical_current_path, &shared_root);
         dest_path
     };
@@ -1663,6 +1636,7 @@ pub fn install_skill_to_shared_category(
     }
 
     let source = Path::new(source_path);
+    require_unmanaged(source)?;
     let skill_name = source
         .file_name()
         .ok_or("Invalid source path")?
@@ -1731,6 +1705,11 @@ pub fn auto_categorize_shared_skills(skill_paths: Vec<String>) -> Result<String,
 
         if !is_path_in_shared_library(&canonical_path, &shared_root) || canonical_path.is_symlink()
         {
+            failed += 1;
+            continue;
+        }
+
+        if managed_location(&skill_dir) {
             failed += 1;
             continue;
         }
@@ -1868,36 +1847,20 @@ fn create_directory_symlink(target: &Path, link_path: &Path) -> Result<(), Strin
     Ok(())
 }
 
-/// Recursively copy a directory
-fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
-        if src_path.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path)?;
+fn unique_bin_skill_path(bin_root: &Path, skill_name: &str) -> Result<PathBuf, String> {
+    for attempt in 0..1000 {
+        let candidate = if attempt == 0 {
+            bin_root.join(skill_name)
         } else {
-            fs::copy(&src_path, &dst_path)?;
+            bin_root.join(format!("{skill_name}-{attempt}"))
+        };
+        match transfer::vacant(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.to_string()),
         }
     }
-    Ok(())
-}
-
-fn unique_bin_skill_path(bin_root: &Path, skill_name: &str) -> PathBuf {
-    let direct = bin_root.join(skill_name);
-    if !direct.exists() && !direct.is_symlink() {
-        return direct;
-    }
-
-    for attempt in 1..1000 {
-        let candidate = bin_root.join(format!("{}-{}", skill_name, attempt));
-        if !candidate.exists() && !candidate.is_symlink() {
-            return candidate;
-        }
-    }
-
-    bin_root.join(format!("{}-bin", skill_name))
+    Err(format!("No free Bin name for '{skill_name}'"))
 }
 
 fn move_path_to_destination(source: &Path, dest: &Path) -> Result<(), String> {
@@ -1909,37 +1872,15 @@ fn move_path_to_destination(source: &Path, dest: &Path) -> Result<(), String> {
                 error
             )
         })?;
+        let expected = fs::read_link(source).map_err(|err| err.to_string())?;
         create_directory_symlink(&target, dest)?;
-        if let Err(error) = fs::remove_file(source) {
-            if fs::read_link(dest).is_ok_and(|current| current == target) {
-                let _ = fs::remove_file(dest);
-            }
-            return Err(format!(
-                "Failed to remove symlink '{}': {}",
-                source.display(),
-                error
-            ));
+        if let Err(error) = transfer::remove_link(source, &expected) {
+            let _ = transfer::remove_link(dest, &target);
+            return Err(error);
         }
         return Ok(());
     }
-
-    if !source.is_dir() {
-        return Err(format!(
-            "Skill path is not a directory: {}",
-            source.display()
-        ));
-    }
-
-    if fs::rename(source, dest).is_ok() {
-        return Ok(());
-    }
-
-    copy_dir_recursive(source, dest)
-        .map_err(|error| format!("Failed to copy skill into Bin: {}", error))?;
-    fs::remove_dir_all(source)
-        .map_err(|error| format!("Failed to remove original skill after bin move: {}", error))?;
-
-    Ok(())
+    transfer::move_directory(source, dest)
 }
 
 fn is_path_inside_root(path: &Path, root: &Path) -> bool {
@@ -1981,6 +1922,8 @@ fn restore_bin_skill_to_agent(source_path: &str, target_agent: &str) -> Result<S
         .find(|config| config.name == target_agent)
         .ok_or_else(|| format!("Unknown agent: {}", target_agent))?;
 
+    require_unmanaged(source)?;
+    require_unmanaged(&target.skills_path)?;
     let detached = DetachedLinks::load()?;
     let skill_name = detached
         .original_name(source, &target.skills_path)
@@ -2005,6 +1948,7 @@ fn restore_bin_skill_to_agent(source_path: &str, target_agent: &str) -> Result<S
 
 fn restore_bin_skill_to_shared_library(source_path: &str) -> Result<String, String> {
     let source = Path::new(source_path);
+    require_unmanaged(source)?;
     let app_settings = settings::load_settings().unwrap_or_default();
     let (category, confidence, reason, model) =
         resolve_shared_library_install_category(source_path, source, &app_settings);
@@ -2052,6 +1996,8 @@ fn restore_bin_skill_to_shared_category_with_assignment(
     let target_dir = shared_root.join(category_slug);
     let dest = target_dir.join(&skill_name);
 
+    require_unmanaged(source)?;
+    require_unmanaged(&target_dir)?;
     fs::create_dir_all(&target_dir)
         .map_err(|error| format!("Failed to create shared category dir: {}", error))?;
 
@@ -2144,7 +2090,7 @@ fn linked_agent_symlinks(
             && Path::new(&skill.path) != source
     }) {
         let path = PathBuf::from(&skill.path);
-        if managed_registration(&path, canonical_path) {
+        if managed_registration(&path, canonical_path) || managed_location(&path) {
             continue;
         }
         let target = fs::read_link(&path)
@@ -2158,13 +2104,7 @@ fn remove_unchanged_links(links: Vec<(PathBuf, PathBuf)>) -> Result<usize, Strin
     let mut removed = 0;
     for (linked, expected) in links {
         if fs::read_link(&linked).is_ok_and(|target| target == expected) {
-            fs::remove_file(&linked).map_err(|error| {
-                format!(
-                    "Moved to Bin, but failed to remove link '{}': {}",
-                    linked.display(),
-                    error
-                )
-            })?;
+            transfer::remove_link(&linked, &expected)?;
             removed += 1;
         }
     }
@@ -2179,6 +2119,7 @@ pub fn move_skill_to_bin(skill_path: &str) -> Result<String, String> {
         return Err(format!("Path does not exist: {}", skill_path));
     }
 
+    require_unmanaged(path)?;
     let skill_name = path
         .file_name()
         .unwrap_or_default()
@@ -2186,6 +2127,7 @@ pub fn move_skill_to_bin(skill_path: &str) -> Result<String, String> {
         .to_string();
     let app_settings = settings::load_settings()?;
     let bin_root = PathBuf::from(app_settings.bin_path);
+    require_unmanaged(&bin_root)?;
     if path
         .parent()
         .is_some_and(|parent| is_path_inside_root(parent, &bin_root))
@@ -2197,7 +2139,7 @@ pub fn move_skill_to_bin(skill_path: &str) -> Result<String, String> {
     }
     fs::create_dir_all(&bin_root)
         .map_err(|error| format!("Failed to create Bin folder: {}", error))?;
-    let dest = unique_bin_skill_path(&bin_root, &skill_name);
+    let dest = unique_bin_skill_path(&bin_root, &skill_name)?;
 
     let shared_root = PathBuf::from(app_settings.shared_library_path);
     let raw_abs = if path.is_absolute() {
@@ -2253,6 +2195,7 @@ pub fn uninstall_skill(skill_path: &str) -> Result<String, String> {
         return Err(format!("Path does not exist: {}", skill_path));
     }
 
+    require_unmanaged(path)?;
     let skill_name = path
         .file_name()
         .unwrap_or_default()
@@ -2261,50 +2204,24 @@ pub fn uninstall_skill(skill_path: &str) -> Result<String, String> {
 
     if path.is_symlink() {
         // Safe: just remove the symlink, not the target
-        fs::remove_file(path).map_err(|e| format!("Failed to remove symlink: {}", e))?;
+        let expected = fs::read_link(path).map_err(|err| err.to_string())?;
+        transfer::remove_link(path, &expected)?;
         Ok(format!("Removed symlink '{}'", skill_name))
     } else {
         let shared_root = get_shared_library_root()?;
         let canonical_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let linked_paths =
-            if !is_path_in_bin(path)? && is_path_in_shared_library(path, &shared_root) {
-                let canonical_string = canonical_path.to_string_lossy().to_string();
-                scan_all_skills_raw()
-                    .into_iter()
-                    .filter(|skill| {
-                        skill.is_symlink
-                            && skill.canonical_path == canonical_string
-                            && skill.path != skill_path
-                    })
-                    .map(|skill| skill.path)
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
-
-        for linked_path in &linked_paths {
-            let linked = Path::new(linked_path);
-            if linked.is_symlink() {
-                fs::remove_file(linked).map_err(|e| {
-                    format!(
-                        "Failed to remove linked symlink '{}': {}",
-                        linked.display(),
-                        e
-                    )
-                })?;
-            }
-        }
-
-        // Physical directory — remove recursively
-        fs::remove_dir_all(path).map_err(|e| format!("Failed to remove directory: {}", e))?;
-
-        if linked_paths.is_empty() {
-            Ok(format!("Removed '{}' and all contents", skill_name))
+        let linked = if !is_path_in_bin(path)? && is_path_in_shared_library(path, &shared_root) {
+            linked_agent_symlinks(&canonical_path, path)?
+        } else {
+            Vec::new()
+        };
+        fs::remove_dir_all(path).map_err(|e| format!("Failed to remove directory: {e}"))?;
+        let removed = remove_unchanged_links(linked)?;
+        if removed == 0 {
+            Ok(format!("Removed '{skill_name}' and all contents"))
         } else {
             Ok(format!(
-                "Removed '{}' and {} linked agent symlinks",
-                skill_name,
-                linked_paths.len()
+                "Removed '{skill_name}' and {removed} linked agent symlinks"
             ))
         }
     }
@@ -2544,6 +2461,366 @@ mod tests {
             invoke("scan_skills", serde_json::json!({})).unwrap();
             fs::rename(&moved, &skill).unwrap();
             assert!(preview().is_err());
+        });
+    }
+
+    #[test]
+    fn recovery_sharing_with_a_failed_link_leaves_the_real_directory_in_place() {
+        with_temp_home(|home| {
+            let source = home.join("original");
+            let dest = home.join("shared");
+            create_skill(&source);
+            assert!(transfer::share_directory(&source, &dest, |_| Err("failure".into())).is_err());
+            assert!(!source.is_symlink());
+            assert!(source.join("SKILL.md").is_file());
+            assert!(!dest.exists());
+            assert_eq!(fs::read_dir(home).unwrap().count(), 1);
+        });
+    }
+
+    #[test]
+    fn recovery_changed_registration_survives_both_replacement_and_cleanup() {
+        with_temp_home(|home| {
+            let source = home.join("original");
+            let next = home.join("next");
+            let link = home.join("link");
+            create_skill(&source);
+            create_skill(&next);
+            symlink_dir(&source, &link);
+            let result = replace_entry(&link, None, |ready| {
+                transfer::remove_link(&link, &source)?;
+                create_directory_symlink(&next, &link)?;
+                create_skill(ready);
+                Ok(())
+            });
+            assert!(result.is_err());
+            assert_eq!(
+                remove_unchanged_links(vec![(link.clone(), source.clone())]).unwrap(),
+                0
+            );
+            assert_eq!(fs::read_link(link).unwrap(), next);
+            assert!(source.join("SKILL.md").exists());
+            assert_eq!(fs::read_dir(home).unwrap().count(), 3);
+        });
+    }
+
+    #[test]
+    fn recovery_exhausted_names_do_not_use_unchecked_fallbacks() {
+        with_temp_home(|home| {
+            let direct = home.join("skill");
+            fs::create_dir(&direct).unwrap();
+            for i in 0..1000 {
+                fs::create_dir(home.join(format!("skill.skill-gate-local-backup-{i}"))).unwrap();
+                if i > 0 {
+                    fs::create_dir(home.join(format!("skill-{i}"))).unwrap();
+                }
+            }
+            assert!(local_conflict_backup_path(&direct).is_err());
+            assert!(unique_bin_skill_path(home, "skill").is_err());
+            assert_eq!(fs::read_dir(home).unwrap().count(), 2000);
+        });
+    }
+
+    #[test]
+    fn recovery_missing_external_source_does_not_replace_a_working_skill() {
+        with_temp_home(|home| {
+            let local = home.join("SharedSkills/example");
+            create_skill(&local);
+            let unavailable = home.join("offline/example");
+            assert!(relink_shared_skill_to_external_source(&local, &unavailable).is_err());
+            assert!(!local.is_symlink());
+            assert!(local.join("SKILL.md").is_file());
+        });
+    }
+
+    #[test]
+    fn recovery_failed_detach_leaves_the_target_link_and_shared_link_in_place() {
+        with_temp_home(|home| {
+            let external = home.join("other/example");
+            create_skill(&external);
+            symlink_dir(&home.join("missing"), &external.join("offline"));
+            let shared = home.join("SharedSkills/example");
+            let agent = home.join(".codex/skills/example");
+            for link in [&shared, &agent] {
+                fs::create_dir_all(link.parent().unwrap()).unwrap();
+            }
+            symlink_dir(&external, &shared);
+            symlink_dir(&shared, &agent);
+            assert!(move_shared_skill_to_agent_local(&shared, "Codex").is_err());
+            assert_eq!(fs::read_link(&agent).unwrap(), shared);
+            assert_eq!(fs::read_link(&shared).unwrap(), external);
+            assert!(agent.join("SKILL.md").is_file());
+            assert_eq!(fs::read_dir(agent.parent().unwrap()).unwrap().count(), 1);
+        });
+    }
+
+    #[test]
+    fn recovery_detach_does_not_delete_bin_or_shared_aliases() {
+        with_temp_home(|home| {
+            let external = home.join("other/example");
+            create_skill(&external);
+            let shared = home.join("SharedSkills/example");
+            let other = home.join("SharedSkills/alternative");
+            let bin = get_bin_root().unwrap().join("example");
+            let agent = home.join(".codex/skills/example");
+            let old = home.join(".claude/skills/example");
+            for link in [&shared, &other, &bin, &agent, &old] {
+                fs::create_dir_all(link.parent().unwrap()).unwrap();
+                symlink_dir(&external, link);
+            }
+            move_shared_skill_to_agent_local(&shared, "Codex").unwrap();
+            for path in [&external, &agent] {
+                assert!(!path.is_symlink());
+                assert!(path.join("SKILL.md").is_file());
+            }
+            assert!(!old.is_symlink());
+            assert!(!shared.is_symlink());
+            assert_eq!(fs::read_link(&other).unwrap(), external);
+            assert_eq!(fs::read_link(&bin).unwrap(), external);
+        });
+    }
+
+    #[test]
+    fn recovery_managed_registrations_cannot_be_moved_removed_or_shared() {
+        with_temp_home(|home| {
+            let library = home.join(".config/magpie/library/skills");
+            let real = library.join("managed");
+            let link = home.join(".codex/skills/managed");
+            create_skill(&real);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink_dir(&real, &link);
+            for path in [&link, &real] {
+                let path = path.to_str().unwrap();
+                assert!(install_skill(path, "Shared Library")
+                    .unwrap_err()
+                    .contains("Magpie"));
+                assert!(install_skill_to_shared_category(path, "uncategorized").is_err());
+                assert!(move_skill_to_bin(path).is_err());
+                assert!(uninstall_skill(path).is_err());
+                assert_eq!(fs::read_link(&link).unwrap(), real);
+                assert!(!real.is_symlink());
+                assert!(real.join("SKILL.md").is_file());
+                assert!(!real.join(SKILL_GATE_METADATA_FILE).exists());
+            }
+            assert!(!home.join("SharedSkills").exists());
+            assert!(!home.join(".claude/skills/managed").exists());
+        });
+    }
+
+    #[test]
+    fn recovery_managed_roots_are_not_used_for_installs_moves_or_bin() {
+        with_temp_home(|home| {
+            let library = home.join(".config/magpie/library/skills");
+            fs::create_dir_all(&library).unwrap();
+            let root = home.join(".codex/skills");
+            fs::create_dir_all(root.parent().unwrap()).unwrap();
+            symlink_dir(&library, &root);
+            let local = home.join(".claude/skills/local");
+            create_skill(&local);
+            let source = local.to_str().unwrap();
+            assert!(install_skill(source, "Codex").is_err());
+            let shared = home.join("SharedSkills/example");
+            create_skill(&shared);
+            assert!(move_shared_skill_to_agent_local(&shared, "Codex").is_err());
+            settings::save_settings(&AppSettings {
+                shared_library_path: root.to_string_lossy().to_string(),
+                bin_path: root.join("unused").to_string_lossy().to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            assert!(move_skill_to_bin(source).is_err());
+            assert!(install_skill_to_shared_category(source, "uncategorized").is_err());
+            assert!(!local.is_symlink());
+            assert!(local.join("SKILL.md").is_file());
+            assert!(shared.join("SKILL.md").is_file());
+            assert_eq!(fs::read_dir(&library).unwrap().count(), 0);
+        });
+    }
+
+    #[test]
+    fn recovery_occupied_destinations_including_empty_directories_stay_intact() {
+        with_temp_home(|home| {
+            let source = home.join("source");
+            create_skill(&source);
+            let dest = home.join("existing");
+            fs::create_dir(&dest).unwrap();
+            assert!(move_path_to_destination(&source, &dest).is_err());
+            assert!(source.join("SKILL.md").is_file());
+            assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+        });
+    }
+
+    #[test]
+    fn recovery_uncopyable_link_does_not_block_repairs_or_get_reassigned() {
+        with_temp_home(|home| {
+            let external = home.join("archive/example");
+            create_skill(&external);
+            symlink_dir(&home.join("offline"), &external.join("files"));
+            let legacy = home.join(".codex/skills/example");
+            fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+            symlink_dir(&external, &legacy);
+            create_skill(&home.join("SharedSkills/example"));
+            create_skill(&home.join("SharedSkills/other"));
+            for _ in 0..2 {
+                let rows = scan_all_skills();
+                assert_eq!(fs::read_link(&legacy).unwrap(), external);
+                assert_eq!(rows.iter().filter(|s| s.name == "other").count(), 5);
+                assert_eq!(rows.iter().filter(|s| s.name == "example").count(), 5);
+            }
+        });
+    }
+
+    #[test]
+    fn recovery_relink_failure_leaves_the_shared_directory_intact() {
+        with_temp_home(|home| {
+            let copy = home.join("SharedSkills/example");
+            create_skill(&copy);
+            fs::write(copy.join("extra.txt"), "original").unwrap();
+            let unsupported = PathBuf::from("x".repeat(8192));
+            assert!(relink_shared_skill_to_external_source(&copy, &unsupported).is_err());
+            assert_eq!(
+                fs::read_to_string(copy.join("extra.txt")).unwrap(),
+                "original"
+            );
+            assert!(!copy.is_symlink());
+        });
+    }
+
+    #[test]
+    fn recovery_repair_failure_keeps_conflicts_and_existing_registrations() {
+        with_temp_home(|home| {
+            let configs = get_agent_configs();
+            let root = home.join(".codex/skills");
+            let local = root.join("local");
+            create_skill(&local);
+            let external = home.join("external");
+            create_skill(&external);
+            let registration = root.join("linked");
+            symlink_dir(&external, &registration);
+            let unsupported = PathBuf::from("x".repeat(8192));
+            for name in ["local", "linked"] {
+                assert!(sync_to_configured_agents(
+                    &configs,
+                    &DetachedLinks::default(),
+                    &unsupported,
+                    name,
+                    Some("Codex"),
+                    LocalConflictStrategy::BackupAndReplace
+                )
+                .is_err());
+            }
+            assert!(local.join("SKILL.md").is_file());
+            assert_eq!(fs::read_link(registration).unwrap(), external);
+            assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+        });
+    }
+
+    #[test]
+    fn recovery_failed_copy_leaves_no_partial_skill_or_merged_target() {
+        with_temp_home(|home| {
+            let source = home.join("source");
+            create_skill(&source);
+            let occupied = home.join("occupied");
+            create_skill(&occupied);
+            fs::write(occupied.join("SKILL.md"), "existing").unwrap();
+            assert!(copy_dir_recursive(&source, &occupied).is_err());
+            assert_eq!(
+                fs::read_to_string(occupied.join("SKILL.md")).unwrap(),
+                "existing"
+            );
+            symlink_dir(&home.join("missing"), &source.join("offline"));
+            let dest = home.join("target");
+            assert!(copy_dir_recursive(&source, &dest).is_err());
+            assert!(!dest.exists());
+            assert!(source.join("SKILL.md").is_file());
+        });
+    }
+
+    #[test]
+    fn recovery_copy_does_not_pull_a_linked_external_directory_into_a_skill() {
+        with_temp_home(|home| {
+            let source = home.join("source");
+            create_skill(&source);
+            let unrelated = home.join("outside");
+            fs::create_dir(&unrelated).unwrap();
+            fs::write(unrelated.join("notes.txt"), "private").unwrap();
+            symlink_dir(&unrelated, &source.join("link"));
+            let dest = home.join("target");
+            assert!(copy_dir_recursive(&source, &dest).is_err());
+            assert!(!dest.exists());
+            assert_eq!(
+                fs::read_to_string(unrelated.join("notes.txt")).unwrap(),
+                "private"
+            );
+        });
+    }
+
+    #[test]
+    fn recovery_file_match_checks_boundaries_and_the_last_byte() {
+        with_temp_home(|home| {
+            let left = home.join("left");
+            let right = home.join("right");
+            let mut bytes = vec![17; 3 * 65536 + 9];
+            fs::write(&left, &bytes).unwrap();
+            fs::write(&right, &bytes).unwrap();
+            assert!(file_contents_match(&left, &right).unwrap());
+            for index in [0, 65535, 65536, bytes.len() - 1] {
+                bytes[index] += 1;
+                fs::write(&right, &bytes).unwrap();
+                assert!(!file_contents_match(&left, &right).unwrap());
+                bytes[index] -= 1;
+            }
+            fs::write(&right, &bytes[..bytes.len() - 1]).unwrap();
+            assert!(!file_contents_match(&left, &right).unwrap());
+        });
+    }
+
+    #[test]
+    fn recovery_missing_replacement_restores_the_original_and_never_overwrites_a_backup() {
+        with_temp_home(|home| {
+            let dest = home.join("local");
+            create_skill(&dest);
+            let existing = home.join("local.skill-gate-local-backup");
+            create_skill(&existing);
+            fs::write(existing.join("SKILL.md"), "previous backup").unwrap();
+            let contents = fs::read(dest.join("SKILL.md")).unwrap();
+            // The prepared entry is gone at the final rename.
+            assert!(replace_entry(&dest, None, |_| Ok(())).is_err());
+            assert_eq!(fs::read(dest.join("SKILL.md")).unwrap(), contents);
+            let error = replace_entry(&dest, Some(&existing), |ready| {
+                create_skill(ready);
+                Ok(())
+            });
+            assert!(error.is_err());
+            assert_eq!(fs::read(dest.join("SKILL.md")).unwrap(), contents);
+            assert_eq!(
+                fs::read(existing.join("SKILL.md")).unwrap(),
+                b"previous backup"
+            );
+            assert_eq!(fs::read_dir(home).unwrap().count(), 2);
+        });
+    }
+
+    #[test]
+    fn recovery_copy_preserves_internal_links_without_recursing_into_the_source() {
+        with_temp_home(|home| {
+            let source = home.join("source");
+            let dest = home.join("other/installed");
+            create_skill(&source);
+            fs::create_dir_all(source.join("refs/sub")).unwrap();
+            fs::write(source.join("refs/guide.txt"), "guide").unwrap();
+            symlink_dir(&source.join("refs"), &source.join("refs/sub/back"));
+            symlink_dir(&source.join("refs"), &source.join("alias"));
+            copy_dir_recursive(&source, &dest).unwrap();
+            assert!(dest.join("alias").is_symlink());
+            assert!(dest.join("refs/sub/back").is_symlink());
+            fs::rename(&source, home.join("away")).unwrap();
+            assert_eq!(
+                fs::read_to_string(dest.join("alias/sub/back/guide.txt")).unwrap(),
+                "guide"
+            );
+            assert!(copy_dir_recursive(&dest, &dest.join("sub/child")).is_err());
+            assert!(!dest.join("sub").exists());
         });
     }
 
