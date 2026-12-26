@@ -333,6 +333,7 @@ pub(crate) fn save_settings_to_path(
     normalized.shared_library_path =
         normalize_shared_library_path(&normalized.shared_library_path)?;
     normalized.bin_path = normalize_bin_path(&normalized.bin_path)?;
+    crate::categorizer::validate_preferences(&normalized)?;
 
     save_private_json(path, &normalized)?;
 
@@ -400,6 +401,28 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("skill-gate-settings-{}-{}", label, unique));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn invalid_classifier_choices_leave_previous_settings_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let initial = AppSettings::default();
+        save_settings_to_path(&path, &initial).unwrap();
+        for invalid in [-0.01, 1.01, f64::NAN] {
+            let draft = AppSettings {
+                categorization_confidence_threshold: invalid,
+                ..initial.clone()
+            };
+            assert!(save_settings_to_path(&path, &draft).is_err());
+            assert_eq!(load_settings_from_path(&path).unwrap(), initial);
+        }
+        let incomplete = AppSettings {
+            categorization_enabled: true,
+            ..initial.clone()
+        };
+        assert!(save_settings_to_path(&path, &incomplete).is_err());
+        assert_eq!(load_settings_from_path(&path).unwrap(), initial);
     }
 
     #[test]

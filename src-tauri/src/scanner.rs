@@ -70,7 +70,7 @@ struct SkillFrontmatter {
     source: Option<String>,
 }
 
-fn is_valid_shared_library_category_slug(value: &str) -> bool {
+pub(crate) fn is_valid_shared_library_category_slug(value: &str) -> bool {
     SHARED_LIBRARY_CATEGORY_SLUGS.contains(&value)
 }
 
@@ -413,15 +413,34 @@ fn fallback_description(content: &str) -> Option<String> {
 // or folder-derived fallback names. The next refresh reads fresh metadata.
 type MetadataCache = HashMap<PathBuf, (SkillFrontmatter, Option<CategoryAssignment>)>;
 
-fn read_skill_metadata(skill_dir: &Path) -> SkillFrontmatter {
-    let skill_md = skill_dir.join("SKILL.md");
-    if !skill_md.exists() {
-        return SkillFrontmatter::default();
+pub(crate) fn read_text_prefix(path: &Path, limit: usize) -> Option<String> {
+    use std::io::Read;
+    if !fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
     }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(limit as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    match String::from_utf8(bytes) {
+        Ok(text) => Some(text),
+        Err(error)
+            if error.utf8_error().error_len().is_none() && error.as_bytes().len() == limit =>
+        {
+            let end = error.utf8_error().valid_up_to();
+            let mut bytes = error.into_bytes();
+            bytes.truncate(end);
+            String::from_utf8(bytes).ok()
+        }
+        Err(_) => None,
+    }
+}
 
-    let content = match fs::read_to_string(&skill_md) {
-        Ok(c) => c,
-        Err(_) => return SkillFrontmatter::default(),
+fn read_skill_metadata(skill_dir: &Path) -> SkillFrontmatter {
+    let Some(content) = read_text_prefix(&skill_dir.join("SKILL.md"), 128 * 1024) else {
+        return SkillFrontmatter::default();
     };
 
     let mut metadata = parse_skill_frontmatter(&content);
@@ -1284,13 +1303,8 @@ fn resolve_shared_library_install_category(
 ) -> (String, Option<f64>, Option<String>, Option<String>) {
     if settings.categorization_enabled {
         if let Ok(classification) = categorizer::categorize_skill_directory(source, settings) {
-            let slug = if is_valid_shared_library_category_slug(&classification.category_slug) {
-                classification.category_slug
-            } else {
-                String::from("uncategorized")
-            };
             return (
-                slug,
+                classification.category_slug,
                 classification.confidence,
                 classification.reason,
                 Some(settings.categorization_model.clone()),
@@ -1718,9 +1732,7 @@ pub fn auto_categorize_shared_skills(
     skill_paths: Vec<String>,
 ) -> Result<ClassificationReport, String> {
     let settings = settings::load_settings()?;
-    if !settings.categorization_enabled {
-        return Err(String::from("Categorization is disabled in Settings"));
-    }
+    categorizer::validate(&settings)?;
 
     let shared_root = get_shared_library_root()?;
     let mut recategorized = 0;
@@ -1769,11 +1781,7 @@ pub fn auto_categorize_shared_skills(
                 }
             };
 
-        let target_slug = if is_valid_shared_library_category_slug(&classification.category_slug) {
-            classification.category_slug
-        } else {
-            String::from("uncategorized")
-        };
+        let target_slug = classification.category_slug;
         let current_slug = resolve_shared_category_from_path(&canonical_path, &shared_root);
 
         if current_slug == target_slug {
@@ -4186,6 +4194,29 @@ body"#,
                 shared_skill.join(SKILL_GATE_METADATA_FILE).exists(),
                 "shared install should write sidecar metadata"
             );
+        });
+    }
+
+    #[test]
+    fn missing_provider_cannot_move_existing_skills_to_uncategorized() {
+        with_temp_home(|home| {
+            let selected = home.join("SharedSkills/data-analysis/items");
+            create_skill(&selected);
+            // Previously saved settings can predate provider validation.
+            settings::save_private_json(
+                &settings::settings_path().unwrap(),
+                &AppSettings {
+                    categorization_enabled: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let result =
+                auto_categorize_shared_skills(vec![selected.to_string_lossy().into_owned()]);
+            assert!(result.is_err());
+            assert!(selected.join("SKILL.md").exists());
+            assert!(!selected.join(SKILL_GATE_METADATA_FILE).exists());
+            assert!(!home.join("SharedSkills/uncategorized/items").exists());
         });
     }
 

@@ -186,9 +186,9 @@ export function SettingsView({
                   Enable semantic categorization
                 </div>
                 <div className="settings-toggle-help">
-                  Uses an OpenAI-compatible chat completion endpoint to assign a
-                  single Shared Library category when skills are imported or
-                  manually auto-categorized.
+                  When importing or categorizing a skill, send its folder name,
+                  visible top-level names and excerpts from SKILL.md and README.md
+                  to this provider. Choose a trusted endpoint.
                 </div>
               </div>
             </label>

@@ -696,7 +696,7 @@ fn is_under_skills_dir(path: &Path) -> bool {
 }
 
 fn read_skill_name(path: &Path) -> Option<String> {
-    let content = fs::read_to_string(path.join("SKILL.md")).ok()?;
+    let content = scanner::read_text_prefix(&path.join("SKILL.md"), 128 * 1024)?;
     let (metadata, _) = split_frontmatter(&content);
     metadata.iter().find_map(|line| {
         let raw = line.strip_prefix("name:")?.trim();

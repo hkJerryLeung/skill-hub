@@ -6,7 +6,7 @@ use std::time::Duration;
 
 const MODEL_RESPONSE_LIMIT: u64 = 4 * 1024 * 1024;
 
-fn model_json<T: serde::de::DeserializeOwned>(reader: impl Read) -> Result<T, String> {
+pub(crate) fn model_json<T: serde::de::DeserializeOwned>(reader: impl Read) -> Result<T, String> {
     let mut bytes = Vec::new();
     reader
         .take(MODEL_RESPONSE_LIMIT + 1)
@@ -147,6 +147,36 @@ fn probe_models(
     models
 }
 
+pub(crate) fn model_endpoint(base_url: &str) -> Result<reqwest::Url, String> {
+    let base = reqwest::Url::parse(base_url.trim()).map_err(|_| "Enter a valid model base URL")?;
+    if !matches!(base.scheme(), "http" | "https")
+        || base.host_str().is_none()
+        || !base.username().is_empty()
+        || base.password().is_some()
+        || base.query().is_some()
+        || base.fragment().is_some()
+    {
+        return Err(
+            "Use an HTTP or HTTPS model base URL without credentials, query or fragment.".into(),
+        );
+    }
+    Ok(base)
+}
+
+pub(crate) fn model_client(base_url: &str) -> Result<Client, String> {
+    let base = model_endpoint(base_url)?;
+    // Do not forward the user's prompt or skill excerpts to another endpoint.
+    let mut builder = Client::builder()
+        .timeout(Duration::from_secs(90))
+        .redirect(reqwest::redirect::Policy::none());
+    if matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|error| format!("Failed to create model client: {error}"))
+}
+
 pub fn chat_with_local_skill_scout(
     request: SkillScoutRequest,
 ) -> Result<SkillScoutResponse, String> {
@@ -161,17 +191,7 @@ pub fn chat_with_local_skill_scout(
         return Err(String::from("Local model base URL cannot be empty"));
     }
 
-    let base =
-        reqwest::Url::parse(request.base_url.trim()).map_err(|_| "Enter a valid model base URL")?;
-    let mut builder = Client::builder().timeout(Duration::from_secs(90));
-    if matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) {
-        builder = builder
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none());
-    }
-    let client = builder
-        .build()
-        .map_err(|error| format!("Failed to create local model client: {}", error))?;
+    let client = model_client(&request.base_url)?;
 
     let content = match request.provider.as_str() {
         "ollama" => chat_with_ollama(&client, &request, prompt),
