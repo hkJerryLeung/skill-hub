@@ -98,6 +98,10 @@ pub enum StartupStatusFilter {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppSettings {
+    /// Display-only explanation for a recovered path. Saving a reviewed
+    /// configuration clears it, and we never trust it from a settings file.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub folder_warning: Option<String>,
     pub shared_library_path: String,
     pub bin_path: String,
     pub theme_mode: ThemeMode,
@@ -118,6 +122,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            folder_warning: None,
             shared_library_path: default_shared_library_path(),
             bin_path: default_bin_path(),
             theme_mode: ThemeMode::Dark,
@@ -162,11 +167,24 @@ pub(crate) fn config_root() -> Result<PathBuf, String> {
     let current = base.join(APP_CONFIG_DIR_NAME);
     let legacy = base.join(LEGACY_APP_CONFIG_DIR_NAME);
 
-    if current.exists() || !legacy.exists() {
+    if !missing_entry(&current) || missing_entry(&legacy) {
         Ok(current)
     } else {
         Ok(legacy)
     }
+}
+
+/// A missing document is normal on first launch. A broken link to that
+/// document or a missing backing volume for a linked folder is different.
+pub(crate) fn missing_entry(path: &Path) -> bool {
+    for entry in path.ancestors() {
+        match fs::symlink_metadata(entry) {
+            Ok(_) => return entry != path && entry.is_dir(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 fn ensure_parent_dir(path: &Path) -> Result<(), String> {
@@ -268,7 +286,7 @@ pub(crate) fn session_path() -> Result<PathBuf, String> {
 }
 
 pub(crate) fn load_settings_from_path(path: &Path) -> Result<AppSettings, String> {
-    if !path.exists() {
+    if missing_entry(path) {
         return Ok(AppSettings::default());
     }
 
@@ -278,16 +296,32 @@ pub(crate) fn load_settings_from_path(path: &Path) -> Result<AppSettings, String
     let mut settings: AppSettings = serde_json::from_str(&content)
         .map_err(|error| format!("Failed to parse settings '{}': {}", path.display(), error))?;
 
+    let mut invalid = Vec::new();
     settings.shared_library_path = normalize_shared_library_path(&settings.shared_library_path)
-        .unwrap_or_else(|_| default_shared_library_path());
-    settings.bin_path =
-        normalize_bin_path(&settings.bin_path).unwrap_or_else(|_| default_bin_path());
+        .unwrap_or_else(|_| {
+            invalid.push("Shared Library");
+            default_shared_library_path()
+        });
+    settings.bin_path = normalize_bin_path(&settings.bin_path).unwrap_or_else(|_| {
+        invalid.push("Bin");
+        default_bin_path()
+    });
+    if !invalid.is_empty() {
+        settings.folder_warning = Some(format!(
+            "Invalid {} path. Review the suggested folders and save to resume scanning.",
+            invalid.join(" and ")
+        ));
+    }
 
     Ok(settings)
 }
 
 pub(crate) fn load_settings() -> Result<AppSettings, String> {
-    load_settings_from_path(&settings_path()?)
+    let settings = load_settings_from_path(&settings_path()?)?;
+    if let Some(warning) = settings.folder_warning {
+        return Err(warning);
+    }
+    Ok(settings)
 }
 
 pub(crate) fn save_settings_to_path(
@@ -295,6 +329,7 @@ pub(crate) fn save_settings_to_path(
     settings: &AppSettings,
 ) -> Result<AppSettings, String> {
     let mut normalized = settings.clone();
+    normalized.folder_warning = None;
     normalized.shared_library_path =
         normalize_shared_library_path(&normalized.shared_library_path)?;
     normalized.bin_path = normalize_bin_path(&normalized.bin_path)?;
@@ -311,7 +346,7 @@ pub(crate) fn save_settings(settings: &AppSettings) -> Result<AppSettings, Strin
 pub(crate) fn load_browser_session_state_from_path(
     path: &Path,
 ) -> Result<BrowserSessionState, String> {
-    if !path.exists() {
+    if missing_entry(path) {
         return Ok(BrowserSessionState::default());
     }
 
@@ -503,5 +538,9 @@ mod tests {
         let loaded = load_settings_from_path(&path).unwrap();
 
         assert_eq!(loaded.bin_path, AppSettings::default().bin_path);
+        assert!(loaded.folder_warning.as_ref().unwrap().contains("Bin"));
+        let saved = save_settings_to_path(&path, &loaded).unwrap();
+        assert_eq!(saved.folder_warning, None);
+        assert!(!fs::read_to_string(path).unwrap().contains("folder_warning"));
     }
 }

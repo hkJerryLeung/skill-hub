@@ -76,6 +76,12 @@
   margin-bottom: 6px;
 }
 
+.settings-card-header .settings-folder-warning {
+  color: var(--accent-warning);
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+
 .settings-card-header p {
   color: var(--text-secondary);
   line-height: 1.5;

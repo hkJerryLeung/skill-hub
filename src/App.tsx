@@ -414,7 +414,9 @@ function App() {
           : null,
       );
       const unavailable: string[] = [];
-      if (scan.status === "fulfilled") setSkills(scan.value);
+      if (settings.value.folder_warning) {
+        openSettings();
+      } else if (scan.status === "fulfilled") setSkills(scan.value);
       else unavailable.push("skills");
       if (agents.status === "fulfilled") setTargets(agents.value);
       else unavailable.push("agents");

@@ -4,6 +4,7 @@ import type { StatusFilter } from "./skillFilters";
 export type ThemeMode = "system" | "dark" | "light";
 
 export interface AppSettings {
+  folder_warning?: string;
   shared_library_path: string;
   bin_path: string;
   theme_mode: ThemeMode;

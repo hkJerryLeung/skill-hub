@@ -28,10 +28,15 @@ impl DetachedLinks {
     }
 
     pub(crate) fn load() -> Result<Self, String> {
-        match fs::read(Self::path()?) {
+        let path = Self::path()?;
+        match fs::read(&path) {
             Ok(data) => serde_json::from_slice(&data)
                 .map_err(|err| format!("Cannot read removed link preferences: {err}")),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound && settings::missing_entry(&path) =>
+            {
+                Ok(Self::default())
+            }
             Err(err) => Err(format!("Cannot open removed link preferences: {err}")),
         }
     }

@@ -106,7 +106,7 @@ export function SettingsView({
           </p>
         </div>
         <div className={`settings-dirty-pill ${dirty ? "dirty" : ""}`}>
-          {dirty ? "Unsaved Changes" : "Saved"}
+          {dirty ? "Unsaved Changes" : draftSettings.folder_warning ? "Review folders" : "Saved"}
         </div>
       </div>
 
@@ -115,6 +115,11 @@ export function SettingsView({
           <div className="settings-card-header">
             <div>
               <h2>Library & Paths</h2>
+              {draftSettings.folder_warning && (
+                <p role="alert" className="settings-folder-warning">
+                  {draftSettings.folder_warning}
+                </p>
+              )}
               <p>
                 Shared Library changes take effect after Save. Matching agent
                 skills are relinked to the shared folder, and conflicting local
@@ -600,7 +605,7 @@ export function SettingsView({
             type="button"
             className="settings-primary-btn"
             onClick={onSave}
-            disabled={!dirty || saving}
+            disabled={(!dirty && !draftSettings.folder_warning) || saving}
           >
             {saving ? "Saving..." : "Save Settings"}
           </button>

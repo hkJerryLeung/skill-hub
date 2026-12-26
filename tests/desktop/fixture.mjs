@@ -47,10 +47,19 @@ function mockDesktop({ theme, broken, file }) {
       mock.calls.push([command, args]);
       if (mock.failed === command) throw new Error("Unavailable " + command);
       switch (command) {
-        case "scan_skills": return rows;
+        case "scan_skills":
+          if (mock.failed === "invalid_folder") throw new Error("Invalid Bin path");
+          return rows;
         case "get_agent_targets": return rows.slice(0, -1).map(({ agent, path }) => ({ name: agent, path, exists: true }));
-        case "get_app_settings":
+        case "get_app_settings": return mock.failed === "invalid_folder"
+          ? { ...settings, folder_warning: "Invalid Bin path. Review the suggested folders and save to resume scanning." }
+          : settings;
         case "get_default_app_settings": return settings;
+        case "save_app_settings": {
+          mock.failed = null;
+          const { folder_warning, ...saved } = args.settingsPayload;
+          return saved;
+        }
         case "get_browser_session_state": return { filter: "all", search: "", status_filter: "all" };
         case "get_app_info": return { product_name: "Skill Gate", version: "1.0.0", settings_path: "/settings.json", session_path: "/session.json" };
         case "read_skill_content": return "# Demo\n\nOffline fixture.";

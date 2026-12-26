@@ -118,6 +118,20 @@ for (const engine of [chromium, webkit]) {
       await page.locator(".skill-card").first().waitFor();
     });
 
+    await check("invalid folder suggestions wait for a deliberate save", { broken: "invalid_folder" }, async ({ page, button, calls }) => {
+      const alert = page.getByRole("alert");
+      assert.match(await alert.innerText(), /Invalid Bin path/);
+      assert.equal((await calls("save_app_settings")).length, 0);
+      assert.equal((await calls("reconcile_shared_library_targets")).length, 0);
+      assert.equal(await button("Cancel").isDisabled(), true);
+      await button("Save Settings").click();
+      await alert.waitFor({ state: "detached" });
+      assert.equal((await calls("save_app_settings")).length, 1);
+      assert.equal((await calls("scan_skills")).length, 2);
+      await page.locator('[data-agent-key="all"]').click();
+      assert.equal(await page.locator(".skill-card").count(), 2);
+    });
+
     for (const action of ["filter", "escape", "blur", "leave"]) {
       await check("drag to Bin with " + action, desktop, async ({ page, calls }) => {
         const rows = page.locator(".skill-card");

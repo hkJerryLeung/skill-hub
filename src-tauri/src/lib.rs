@@ -23,9 +23,9 @@ fn focus_main_window<R: Runtime>(app: &tauri::AppHandle<R>) {
 }
 
 #[tauri::command]
-fn scan_skills(roots: tauri::State<'_, PreviewRoots>) -> Vec<SkillInfo> {
+fn scan_skills(roots: tauri::State<'_, PreviewRoots>) -> Result<Vec<SkillInfo>, String> {
     let skills = scanner::scan_all_skills();
-    roots.replace(&skills);
+    roots.replace(skills.as_deref().unwrap_or_default());
     skills
 }
 
@@ -79,7 +79,7 @@ fn chat_with_local_skill_scout(request: SkillScoutRequest) -> Result<SkillScoutR
 
 #[tauri::command]
 fn get_app_settings() -> Result<AppSettings, String> {
-    settings::load_settings()
+    settings::load_settings_from_path(&settings::settings_path()?)
 }
 
 #[tauri::command]
