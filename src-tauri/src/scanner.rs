@@ -164,7 +164,7 @@ struct AgentConfig {
 
 /// Get the list of known agent skill directories
 fn get_agent_configs() -> Vec<AgentConfig> {
-    let home = dirs::home_dir().unwrap_or_default();
+    let home = settings::home_dir().unwrap_or_default();
     let app_settings = settings::load_settings().unwrap_or_default();
     let shared_library_path = PathBuf::from(app_settings.shared_library_path);
     vec![
@@ -2277,41 +2277,51 @@ pub fn batch_migrate_skills(skills: Vec<SkillInfo>, target_agent: &str) -> Resul
 mod tests {
     use super::*;
     use crate::settings::{self, AppSettings};
-    use std::sync::{Mutex, OnceLock};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    static HOME_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
     fn with_temp_home<T>(test: impl FnOnce(&Path) -> T) -> T {
-        let _guard = HOME_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        let original_home = std::env::var_os("HOME");
+        static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let temp_home = std::env::temp_dir().join(format!(
-            "skill-gate-test-{}",
+            "skill-gate-test-{}-{}-{}",
+            std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-
-        fs::create_dir_all(&temp_home).unwrap();
-        std::env::set_var("HOME", &temp_home);
-
+        fs::create_dir(&temp_home).unwrap();
+        let previous = settings::test_home(Some(temp_home.clone()));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(&temp_home)));
-
-        match original_home {
-            Some(home) => std::env::set_var("HOME", home),
-            None => std::env::remove_var("HOME"),
-        }
-
+        settings::test_home(previous);
         let _ = fs::remove_dir_all(&temp_home);
 
         match result {
             Ok(value) => value,
             Err(err) => std::panic::resume_unwind(err),
         }
+    }
+
+    #[test]
+    fn parallel_fixtures_have_independent_config_and_agent_roots() {
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    with_temp_home(|home| {
+                        assert!(settings::settings_path().unwrap().starts_with(home));
+                        assert!(get_agent_configs()
+                            .iter()
+                            .all(|target| target.skills_path.starts_with(home)));
+                        let path = home.join("SharedSkills/overlap");
+                        create_skill(&path);
+                        assert_eq!(scan_all_skills().len(), 5);
+                        assert!(home.join(".codex/skills/overlap").is_symlink());
+                    })
+                });
+            }
+        });
     }
 
     fn create_skill(path: &Path) {

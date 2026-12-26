@@ -4,6 +4,35 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(not(test))]
+use dirs::config_dir;
+#[cfg(not(test))]
+pub(crate) use dirs::home_dir;
+
+// Never let a test discover the developer's real settings or skills via
+// Windows Known Folders, XDG_CONFIG_HOME or another test's HOME change.
+#[cfg(test)]
+thread_local! {
+    static TEST_HOME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_home(value: Option<PathBuf>) -> Option<PathBuf> {
+    TEST_HOME.with(|home| home.replace(value))
+}
+
+#[cfg(test)]
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    TEST_HOME.with(|home| home.borrow().clone()).or_else(|| {
+        Some(std::env::temp_dir().join(format!("skill-gate-default-{}", std::process::id())))
+    })
+}
+
+#[cfg(test)]
+fn config_dir() -> Option<PathBuf> {
+    home_dir().map(|path| path.join(".config"))
+}
+
 const APP_CONFIG_DIR_NAME: &str = "skill-gate";
 const LEGACY_APP_CONFIG_DIR_NAME: &str = "skill-hub";
 
@@ -109,7 +138,7 @@ impl Default for AppSettings {
 }
 
 fn default_shared_library_path() -> String {
-    dirs::home_dir()
+    home_dir()
         .unwrap_or_else(|| PathBuf::from("~"))
         .join("SharedSkills")
         .to_string_lossy()
@@ -119,7 +148,7 @@ fn default_shared_library_path() -> String {
 pub(crate) fn default_bin_path() -> String {
     config_root()
         .unwrap_or_else(|_| {
-            dirs::home_dir()
+            home_dir()
                 .unwrap_or_else(|| PathBuf::from("~"))
                 .join(".skill-gate")
         })
@@ -129,8 +158,7 @@ pub(crate) fn default_bin_path() -> String {
 }
 
 pub(crate) fn config_root() -> Result<PathBuf, String> {
-    let base =
-        dirs::config_dir().ok_or_else(|| String::from("Failed to resolve config directory"))?;
+    let base = config_dir().ok_or_else(|| String::from("Failed to resolve config directory"))?;
     let current = base.join(APP_CONFIG_DIR_NAME);
     let legacy = base.join(LEGACY_APP_CONFIG_DIR_NAME);
 
@@ -198,12 +226,11 @@ pub(crate) fn save_private_json(path: &Path, data: &impl Serialize) -> Result<()
 
 fn expand_home_prefix(value: &str) -> Result<PathBuf, String> {
     if value == "~" {
-        return dirs::home_dir().ok_or_else(|| String::from("Failed to resolve home directory"));
+        return home_dir().ok_or_else(|| String::from("Failed to resolve home directory"));
     }
 
     if let Some(rest) = value.strip_prefix("~/") {
-        let home =
-            dirs::home_dir().ok_or_else(|| String::from("Failed to resolve home directory"))?;
+        let home = home_dir().ok_or_else(|| String::from("Failed to resolve home directory"))?;
         return Ok(home.join(rest));
     }
 
