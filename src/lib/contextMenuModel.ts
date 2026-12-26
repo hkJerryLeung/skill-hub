@@ -7,6 +7,7 @@ type SkillLike = {
   canonical_path: string;
   agent: string;
   is_symlink: boolean;
+  managed_by_magpie?: boolean;
 };
 
 export type ContextMenuTone = "default" | "danger";
@@ -72,7 +73,7 @@ export const buildSkillMenuItems = ({
           { id: "reveal", label: "Reveal in Finder" },
         ]
       : [],
-    danger: isSingle
+    danger: isSingle && !first.managed_by_magpie
       ? [
           {
             id: first.agent === "Bin" ? "delete-permanently" : "remove",

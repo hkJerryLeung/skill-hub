@@ -200,6 +200,10 @@ function App() {
 
   const [skillContent, setSkillContent] = useState("");
   const [skillFiles, setSkillFiles] = useState<string[]>([]);
+  const [detailWarning, setDetailWarning] = useState("");
+  const [removalError, setRemovalError] = useState("");
+  const [removing, setRemoving] = useState(false);
+  const removalPending = useRef(false);
   const [contentLoading, setContentLoading] = useState(false);
   const [targets, setTargets] = useState<AgentTarget[]>([]);
   const [toast, setToast] = useState<Toast | null>(null);
@@ -338,26 +342,23 @@ function App() {
     cardRefs.current.get(getSkillId(skill))?.focus({ preventScroll: true });
     selectedSkillRef.current = skill;
     setSelected(skill);
+    setDetailWarning("");
+    setRemovalError("");
     setSkillContent("");
     setSkillFiles([]);
     setContentLoading(true);
-    try {
-      const [content, files] = await Promise.all([
-        invoke<string>("read_skill_content", { skillPath: skill.path }),
-        invoke<string[]>("list_skill_files", { skillPath: skill.path }),
-      ]);
-      if (detailRequestIdRef.current !== requestId) return;
-      setSkillContent(content);
-      setSkillFiles(files);
-    } catch {
-      if (detailRequestIdRef.current !== requestId) return;
-      setSkillContent("Could not load SKILL.md");
-      setSkillFiles([]);
-    } finally {
-      if (detailRequestIdRef.current === requestId) {
-        setContentLoading(false);
-      }
-    }
+    const [content, files] = await Promise.allSettled([
+      invoke<string>("read_skill_content", { skillPath: skill.path }),
+      invoke<string[]>("list_skill_files", { skillPath: skill.path }),
+    ]);
+    if (detailRequestIdRef.current !== requestId) return;
+    const warnings: string[] = [];
+    if (content.status === "fulfilled") setSkillContent(content.value);
+    else warnings.push(`Could not load SKILL.md. ${String(content.reason)}`);
+    if (files.status === "fulfilled") setSkillFiles(files.value);
+    else warnings.push(`Could not list files. ${String(files.reason)}`);
+    setDetailWarning(warnings.join(" "));
+    setContentLoading(false);
   };
 
   const openSettings = () => {
@@ -855,6 +856,10 @@ function App() {
     move: () => Promise<MigrationReport>,
   ) => {
     if (batch.length === 0 || migrationInFlightRef.current) return;
+    if (batch.every((skill) => skill.managed_by_magpie)) {
+      showToast("Change these registrations in Magpie.", "error");
+      return;
+    }
     migrationInFlightRef.current = true;
     const label = batch.length === 1 ? "skill" : "skills";
     try {
@@ -1068,7 +1073,7 @@ function App() {
     const url = githubInstallUrl.trim();
     const skillName = githubInstallSkillName.trim();
 
-    if (url === "" || marketTarget === "") return;
+    if (githubInstalling || url === "" || marketTarget === "") return;
 
     setGithubInstalling(true);
     try {
@@ -1153,35 +1158,41 @@ function App() {
   };
 
   const handleRemoveSkill = async (skill: SkillInfo) => {
+    if (removalPending.current || skill.managed_by_magpie) return;
+    removalPending.current = true;
+    setRemoving(true);
+    setRemovalError("");
     const isBinSkill = skill.agent === "Bin";
-    const confirmed = await confirmIfNeeded(
-      isBinSkill
-        ? `Delete "${skill.name}" permanently? This cannot be undone.`
-        : `Move "${skill.name}" from ${skill.agent} to Bin?${
-            skill.agent === "Shared Library"
-              ? " Linked agent symlinks will be removed."
-              : skill.is_symlink
-                ? " The source will stay where it is."
-                : ""
-          }`,
-      appSettings?.confirm_before_uninstall ?? true,
-    );
-    if (!confirmed) return;
-
     try {
+      const confirmed = await confirmIfNeeded(
+        isBinSkill
+          ? `Delete "${skill.name}" permanently? This cannot be undone.`
+          : `Move "${skill.name}" from ${skill.agent} to Bin?${
+              skill.agent === "Shared Library"
+                ? " Linked agent symlinks will be removed."
+                : skill.is_symlink
+                  ? " The source will stay where it is."
+                  : ""
+            }`,
+        appSettings?.confirm_before_uninstall ?? true,
+      );
+      if (!confirmed) return;
       const command = isBinSkill ? "uninstall_skill" : "move_skill_to_bin";
       const result = await invoke<string>(command, {
         skillPath: skill.path,
       });
       showToast(result, "success");
-      const wasSelected = selected?.path === skill.path;
-      if (wasSelected) {
+      if (selectedSkillRef.current?.path === skill.path) {
         closeDetail();
       }
-      await refreshSkills({ reloadSelected: !wasSelected && !!selected });
+      await refreshSkills({ reloadSelected: !!selectedSkillRef.current });
       await refreshMeta();
     } catch (err) {
-      showToast(String(err), "error");
+      if (selectedSkillRef.current?.path === skill.path) setRemovalError(String(err));
+      else showToast(String(err), "error");
+    } finally {
+      removalPending.current = false;
+      setRemoving(false);
     }
   };
 
@@ -1888,8 +1899,11 @@ function App() {
 
       {localBrowserOpen && selected && (
         <SkillFlowView
+          key={selected.path}
           selected={selected}
           contentLoading={contentLoading}
+          warning={[detailWarning, removalError].filter(Boolean).join(" ")}
+          removing={removing}
           skillContent={skillContent}
           skillFiles={skillFiles}
           onClose={closeDetail}

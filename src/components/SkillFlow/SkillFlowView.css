@@ -119,6 +119,23 @@
   color: var(--accent-danger);
 }
 
+.skill-flow-action-button:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.skill-flow-warning {
+  flex: none;
+  max-height: 24vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  border-left: 3px solid var(--accent-danger);
+  padding: var(--sp-3) var(--sp-6);
+  font-size: var(--font-sm);
+}
+
 .skill-flow-canvas {
   position: relative;
   flex: 1;

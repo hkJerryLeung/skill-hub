@@ -389,6 +389,7 @@ export function MarketView({
               <input
                 type="url"
                 value={githubInstallUrl}
+                disabled={githubInstalling}
                 onChange={(event) => setGithubInstallUrl(event.target.value)}
                 placeholder="https://github.com/owner/repo or .../tree/main/skills/my-skill"
               />
@@ -399,6 +400,7 @@ export function MarketView({
               <input
                 type="text"
                 value={githubInstallSkillName}
+                disabled={githubInstalling}
                 onChange={(event) => setGithubInstallSkillName(event.target.value)}
                 placeholder="Optional for multi-skill repos"
               />
@@ -408,6 +410,7 @@ export function MarketView({
               <span>Install to</span>
               <select
                 value={installTarget}
+                disabled={githubInstalling}
                 onChange={(event) => setInstallTarget(event.target.value)}
               >
                 {installTargets.map((target) => (

@@ -5,7 +5,7 @@ import { resolve, sep } from "node:path";
 
 const dist = resolve("dist");
 
-function mockDesktop({ theme, broken, file, batch }) {
+function mockDesktop({ theme, broken, file, batch, managed }) {
   const rows = ["Shared Library", "Claude Code", "Codex", "Bin"].map((agent) => ({
     agent,
     name: agent === "Bin" ? "Removed" : "Demo",
@@ -13,6 +13,7 @@ function mockDesktop({ theme, broken, file, batch }) {
     path: "/fixture/" + agent + "/demo",
     canonical_path: agent === "Bin" ? "/bin/demo" : "/shared/demo",
     is_symlink: ["Claude Code", "Codex"].includes(agent),
+    managed_by_magpie: Boolean(managed) && agent === "Codex",
     category: null,
     category_assignment_mode: null,
     category_confidence: null,
@@ -83,7 +84,13 @@ function mockDesktop({ theme, broken, file, batch }) {
           }
           return new TextEncoder().encode("<b>Sample 文字</b>").buffer;
         case "plugin:dialog|message": return batch ? "Ok" : "Cancel";
-        case "move_skill_to_bin": return move(args.skillPath, "Bin");
+        case "move_skill_to_bin":
+          if (batch === "pending") {
+            return new Promise((resolve, reject) => {
+              mock.pending[command] = { resolve, reject };
+            });
+          }
+          return move(args.skillPath, "Bin");
         case "move_shared_skill_to_category": return move(args.skillPath, "Shared Library", args.categorySlug);
         case "batch_migrate_skills": {
           const report = { succeeded: [], failures: [] };
@@ -99,6 +106,7 @@ function mockDesktop({ theme, broken, file, batch }) {
         }
         case "detect_local_skill_models":
         case "chat_with_local_skill_scout":
+        case "install_skill_from_github":
           return new Promise((resolve, reject) => {
             mock.pending[command] = { resolve, reject };
           });
@@ -132,7 +140,7 @@ export async function withDesktop(browser, options, run) {
     const page = await context.newPage();
     page.setDefaultTimeout(5000);
     page.on("pageerror", (error) => errors.push(error.message));
-    await page.addInitScript(mockDesktop, { theme, broken, file, batch: options.batch });
+    await page.addInitScript(mockDesktop, { theme, broken, file, batch: options.batch, managed: options.managed });
     await page.goto("http://skill.test/");
     await page.locator(".loading-container").waitFor({ state: "hidden" });
     const button = (name) => page.getByRole("button", { name, exact: true });

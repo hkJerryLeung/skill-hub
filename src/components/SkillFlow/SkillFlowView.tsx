@@ -14,6 +14,8 @@ interface SkillFlowViewProps {
   contentLoading: boolean;
   skillContent: string;
   skillFiles: string[];
+  warning: string;
+  removing: boolean;
   onClose: () => void;
   onRemove: (skill: SkillInfo) => void | Promise<void>;
 }
@@ -26,6 +28,8 @@ export function SkillFlowView({
   contentLoading,
   skillContent,
   skillFiles,
+  warning,
+  removing,
   onClose,
   onRemove,
 }: SkillFlowViewProps) {
@@ -41,6 +45,7 @@ export function SkillFlowView({
 
   const [Canvas, setCanvas] = useState<Canvas | null>(null);
   const [canvasError, setCanvasError] = useState(false);
+  const [revealError, setRevealError] = useState("");
 
   useEffect(() => {
     let active = true;
@@ -85,6 +90,7 @@ export function SkillFlowView({
             <span>{selected.agent}</span>
             <span>{selected.is_symlink ? "SYMLINK" : "LOCAL"}</span>
             <span>{categoryLabel}</span>
+            {selected.managed_by_magpie && <span>Managed by Magpie</span>}
           </div>
         </div>
 
@@ -93,10 +99,11 @@ export function SkillFlowView({
             className="skill-flow-action-button"
             type="button"
             onClick={async () => {
+              setRevealError("");
               try {
                 await revealItemInDir(selected.path);
-              } catch (error) {
-                console.error("Failed to reveal path:", error);
+              } catch {
+                setRevealError("Could not reveal this skill. Refresh the library and try again.");
               }
             }}
             title="Reveal in Finder"
@@ -104,17 +111,18 @@ export function SkillFlowView({
             <FolderOpenIcon size={14} />
             Reveal
           </button>
-          <button
-            className="skill-flow-action-button skill-flow-action-button-danger"
-            type="button"
-            onClick={() => {
-              void onRemove(selected);
-            }}
-            title={removeLabel}
-          >
-            <TrashIcon size={14} />
-            {removeLabel}
-          </button>
+          {!selected.managed_by_magpie && (
+            <button
+              className="skill-flow-action-button skill-flow-action-button-danger"
+              type="button"
+              disabled={removing}
+              onClick={() => void onRemove(selected)}
+              title={removeLabel}
+            >
+              <TrashIcon size={14} />
+              {removeLabel}
+            </button>
+          )}
           <button
             className="skill-flow-close"
             type="button"
@@ -125,6 +133,12 @@ export function SkillFlowView({
           </button>
         </div>
       </header>
+
+      {(warning || revealError) && (
+        <div className="skill-flow-warning" role="alert">
+          {[warning, revealError].filter(Boolean).join(" ")}
+        </div>
+      )}
 
       <main className="skill-flow-canvas">
         {canvasError ? (

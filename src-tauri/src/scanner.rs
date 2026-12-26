@@ -54,6 +54,8 @@ pub struct SkillInfo {
     pub canonical_path: String,
     pub agent: String,
     pub is_symlink: bool,
+    #[serde(default)]
+    pub managed_by_magpie: bool,
     pub category: Option<String>,
     pub category_assignment_mode: Option<CategoryAssignmentMode>,
     pub category_confidence: Option<f64>,
@@ -753,6 +755,11 @@ fn build_skill_info(
 ) -> SkillInfo {
     let canonical = fs::canonicalize(skill_path).unwrap_or_else(|_| skill_path.to_path_buf());
     let canonical_path = canonical.to_string_lossy().into_owned();
+    let managed_by_magpie = if is_symlink {
+        managed_registration(skill_path, &canonical)
+    } else {
+        magpie_library_path(skill_path) || magpie_library_path(&canonical)
+    };
     let (metadata, category_assignment) = cache.entry(canonical).or_insert_with(|| {
         (
             read_skill_metadata(skill_path),
@@ -770,6 +777,7 @@ fn build_skill_info(
         canonical_path,
         agent: agent.to_string(),
         is_symlink,
+        managed_by_magpie,
         category,
         category_assignment_mode: category_assignment
             .as_ref()
@@ -2358,6 +2366,7 @@ mod tests {
             canonical_path: String::from(path),
             agent: String::from("Codex"),
             is_symlink,
+            managed_by_magpie: false,
             category: None,
             category_assignment_mode: None,
             category_confidence: None,
@@ -3341,6 +3350,7 @@ mod tests {
                     canonical_path: bin_skill.to_string_lossy().to_string(),
                     agent: String::from(BIN_AGENT_NAME),
                     is_symlink: false,
+                    managed_by_magpie: false,
                     category: None,
                     category_assignment_mode: None,
                     category_confidence: None,
@@ -3474,6 +3484,7 @@ mod tests {
                     canonical_path: canonical_skill.to_string_lossy().to_string(),
                     agent: String::from("Antigravity"),
                     is_symlink: true,
+                    managed_by_magpie: false,
                     category: None,
                     category_assignment_mode: None,
                     category_confidence: None,
@@ -3849,6 +3860,7 @@ mod tests {
                     canonical_path: shared_skill.to_string_lossy().to_string(),
                     agent: String::from("Shared Library"),
                     is_symlink: false,
+                    managed_by_magpie: false,
                     category: None,
                     category_assignment_mode: None,
                     category_confidence: None,
@@ -3993,6 +4005,10 @@ mod tests {
             }
             for _ in 0..2 {
                 let rows = scan_all_skills().unwrap();
+                assert_eq!(rows.iter().filter(|row| row.managed_by_magpie).count(), 3);
+                assert!(rows
+                    .iter()
+                    .all(|row| row.managed_by_magpie == (row.agent == "Codex")));
                 assert_eq!(
                     rows.iter()
                         .filter(|row| row.agent == "Codex" && row.is_symlink)

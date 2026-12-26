@@ -34,6 +34,43 @@ for (const engine of [chromium, webkit]) {
       });
     }
 
+    await check("GitHub installs preserve the target and editable values on retry", {}, async ({ page, button, calls, settle }) => {
+      await button("Install via GitHub").click();
+      const url = page.getByLabel("GitHub URL");
+      const hint = page.getByLabel("Skill name hint");
+      const target = page.getByRole("combobox", { name: /Install to/i });
+      const command = "install_skill_from_github";
+      const githubUrl = "https://github.com/fixture/demo/tree/master/skills/clip";
+      const install = button("Install from GitHub");
+      assert.equal(await target.inputValue(), "Shared Library");
+      assert.equal(await target.locator('option[value="Bin"]').count(), 0);
+      assert.ok(await install.isDisabled());
+      await url.fill(githubUrl);
+      await hint.fill("  字幕  ");
+      await target.selectOption("Codex");
+      await install.click();
+      await button("Installing...").waitFor();
+      for (const control of [url, hint, target, button("Installing...")]) assert.ok(await control.isDisabled());
+      assert.deepEqual(await calls(command), [{
+        githubUrl, skillName: "字幕", targetAgent: "Codex", marketSource: null, marketUrl: null,
+      }]);
+      await settle(command, null, true);
+      await page.locator(".toast.error").waitFor();
+      for (const control of [url, hint, target, install]) assert.ok(await control.isEnabled());
+      assert.equal(await url.inputValue(), githubUrl);
+      assert.equal(await hint.inputValue(), "  字幕  ");
+      assert.equal(await target.inputValue(), "Codex");
+      await hint.fill("");
+      await install.click();
+      await settle(command, "Installed");
+      await page.locator(".toast.success").waitFor();
+      assert.equal((await calls(command))[1].skillName, null);
+      assert.equal(await url.inputValue(), "");
+      assert.equal(await hint.inputValue(), "");
+      assert.equal(await target.inputValue(), "Codex");
+      assert.equal((await calls("scan_skills")).length, 2);
+    });
+
     for (const outcome of ["empty", "error"]) {
       await check("model discovery stops on " + outcome, {}, async ({ page, button, calls, settle }) => {
         await button("AI Install").click();
@@ -229,6 +266,78 @@ for (const engine of [chromium, webkit]) {
         assert.match(await demo.getAttribute("class"), /multi-selected/);
       });
     }
+
+    for (const failed of ["read_skill_content", "list_skill_files"]) {
+      await check("one failed detail read keeps the other pane " + failed, desktop, async ({ page }) => {
+        await page.evaluate((cmd) => { window.mock.failed = cmd; }, failed);
+        const row = page.locator(".skill-card").first();
+        await row.click();
+        const dialog = page.getByRole("dialog");
+        await dialog.locator(".skill-flow-node").first().waitFor();
+        const alert = dialog.getByRole("alert");
+        assert.ok(await alert.isVisible());
+        if (failed === "list_skill_files") {
+          assert.match(await alert.innerText(), /files/i);
+          await dialog.getByText("Offline fixture.").waitFor();
+        } else {
+          assert.match(await alert.innerText(), /SKILL.md/);
+          await dialog.locator(".skill-flow-attachment pre").waitFor();
+        }
+        await page.keyboard.press("Escape");
+        await page.evaluate(() => { window.mock.failed = null; });
+        await row.click();
+        await dialog.getByText("Offline fixture.").waitFor();
+        await dialog.locator(".skill-flow-attachment pre").waitFor();
+        assert.equal(await alert.count(), 0);
+      });
+    }
+
+    await check("managed registrations allow inspection without removal", { managed: true }, async ({ page, button, calls }) => {
+      await page.locator('[data-agent-key="Codex"]').click();
+      const row = page.locator(".skill-card").first();
+      await row.click({ button: "right" });
+      await page.getByText("Open Details").waitFor();
+      assert.equal(await page.getByText("Move to Bin").count(), 0);
+      await page.getByText("Open Details").click();
+      const dialog = page.getByRole("dialog");
+      await dialog.locator(".skill-flow-node").first().waitFor();
+      assert.ok(await dialog.getByText("Managed by Magpie").isVisible());
+      assert.equal(await button("Move to Bin").count(), 0);
+      await page.keyboard.press("Escape");
+      const card = await row.boundingBox();
+      const bin = await page.locator('[data-agent-key="Bin"]').boundingBox();
+      await page.mouse.move(card.x + 20, card.y + 20);
+      await page.mouse.down();
+      await page.mouse.move(bin.x + 10, bin.y + 10, { steps: 5 });
+      await page.mouse.up();
+      assert.match(await page.locator(".toast.error").innerText(), /Magpie/);
+      assert.equal((await calls("plugin:dialog|message")).length, 0);
+      assert.equal((await calls("move_skill_to_bin")).length, 0);
+    });
+
+    await check("delayed removal is single-shot and errors are visible inside the dialog", { batch: "pending" }, async ({ page, button, calls, settle }) => {
+      const row = page.locator(".skill-card").filter({ hasText: "Demo" });
+      const removal = "move_skill_to_bin";
+      await row.click();
+      const remove = button("Move to Bin");
+      await remove.click();
+      await page.waitForFunction((cmd) => Boolean(window.mock.pending[cmd]), removal);
+      assert.ok(await remove.isDisabled());
+      await settle(removal, null, true);
+      const dialog = page.getByRole("dialog");
+      const warning = dialog.getByRole("alert");
+      assert.match(await warning.innerText(), /Unavailable/);
+      assert.equal((await calls(removal)).length, 1);
+      assert.ok(await remove.isEnabled());
+      await remove.click();
+      await page.keyboard.press("Escape");
+      await page.locator(".skill-card").filter({ hasText: "Another" }).click();
+      await settle(removal, "Done");
+      await page.waitForFunction(() => window.mock.calls.filter(([cmd]) => cmd === "scan_skills").length === 2);
+      assert.equal(await dialog.locator("h3").innerText(), "Another");
+      assert.equal(await warning.count(), 0);
+      assert.equal((await calls(removal)).length, 2);
+    });
 
     for (const file of ["test.png", "sample.html", "large.md"]) {
       await check("keyboard open, preview and close " + file, { ...desktop, file }, async ({ page, calls }) => {
