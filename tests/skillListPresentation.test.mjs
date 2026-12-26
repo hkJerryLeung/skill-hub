@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+  buildSidebarCounts,
   buildSkillPresentation,
 } from "../src/lib/skillListPresentation.ts";
 
@@ -54,6 +55,25 @@ const binSkill = {
   canonical_path: "/Users/example/Library/Application Support/skill-gate/bin/removed-skill",
   agent: "Bin",
 };
+
+const alias = { ...sharedLocal, path: "/other/shared", is_symlink: true };
+const anotherLocal = { ...localSkill, canonical_path: "", path: "/other/local" };
+const mixed = [claudeSymlink, alias, codexSymlink, localSkill, binSkill, sharedLocal, anotherLocal];
+const counts = buildSidebarCounts(mixed);
+for (const [agent, expected] of [
+  ["all", 3],
+  ["Shared Library", 1],
+  ["Claude Code", 3],
+  ["Codex", 1],
+  ["Bin", 1],
+]) {
+  assert.equal(counts.get(agent), expected);
+  assert.equal(counts.get(agent), buildSkillPresentation(mixed, agent).skills.length);
+}
+assert.equal(buildSkillPresentation(mixed, "all").skills[0].path, sharedLocal.path);
+assert.equal(buildSkillPresentation(mixed, "Shared Library").skills[0].path, alias.path);
+assert.equal(buildSidebarCounts([]).get("all"), 0);
+assert.equal(buildSidebarCounts([binSkill]).get("all"), 0);
 
 const presentedAll = buildSkillPresentation(
   [sharedLocal, claudeSymlink, codexSymlink, localSkill],

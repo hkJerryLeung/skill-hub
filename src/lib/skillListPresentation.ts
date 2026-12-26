@@ -1,15 +1,10 @@
-import type { StatusCounts, StatusFilter } from "./skillFilters";
+import { applyStatusFilter, getStatusCounts, type StatusCounts, type StatusFilter } from "./skillFilters.ts";
 import type { SkillInfo } from "./skillTypes";
 import {
   DEFAULT_SHARED_CATEGORY_SLUG,
   getSharedLibraryCategoryLabel,
   SHARED_LIBRARY_CATEGORIES,
 } from "./sharedLibraryCategories.ts";
-
-interface SkillGroup {
-  skills: SkillInfo[];
-  firstIndex: number;
-}
 
 export interface SharedCategoryPresentation {
   slug: string;
@@ -30,79 +25,51 @@ interface SkillPresentation {
   sharedCategoryCounts: SharedCategoryCount[];
 }
 
-function withDisplaySymlink(skill: SkillInfo, isSymlink: boolean): SkillInfo {
-  return skill.is_symlink === isSymlink ? skill : { ...skill, is_symlink: isSymlink };
-}
+const sourceKey = (skill: SkillInfo) => skill.canonical_path || skill.path;
 
-function getFallbackStatusCounts(skills: SkillInfo[]): StatusCounts {
-  return {
-    all: skills.length,
-    symlinked: skills.filter((skill) => skill.is_symlink).length,
-    local: skills.filter((skill) => !skill.is_symlink).length,
-  };
-}
-
-function chooseDefaultRepresentative(skills: SkillInfo[]): SkillInfo {
-  return (
-    skills.find(
-      (skill) => skill.agent === "Shared Library" && !skill.is_symlink,
-    ) ??
-    skills.find((skill) => !skill.is_symlink) ??
-    skills[0]
-  );
-}
-
-function isSharedBackedGroup(skills: SkillInfo[]): boolean {
-  return skills.some((skill) => skill.is_symlink);
-}
-
-function presentGroup(skills: SkillInfo[]): SkillInfo {
-  return withDisplaySymlink(
-    chooseDefaultRepresentative(skills),
-    isSharedBackedGroup(skills),
-  );
-}
-
-function presentSharedLibraryGroup(skills: SkillInfo[]): SkillInfo {
-  const sharedSkill = skills.find((skill) => skill.agent === "Shared Library");
-  return withDisplaySymlink(
-    sharedSkill ?? chooseDefaultRepresentative(skills),
-    isSharedBackedGroup(skills),
-  );
-}
-
-function buildGroups(skills: SkillInfo[]): SkillGroup[] {
-  const groups = new Map<string, SkillGroup>();
-
-  skills.forEach((skill, index) => {
-    const key = skill.canonical_path || skill.path;
-    const existing = groups.get(key);
-    if (existing) {
-      existing.skills.push(skill);
-      return;
-    }
-
-    groups.set(key, {
-      skills: [skill],
-      firstIndex: index,
-    });
-  });
-
-  return Array.from(groups.values()).sort((left, right) => left.firstIndex - right.firstIndex);
-}
-
-function filterSkillsByStatus(
-  skills: SkillInfo[],
-  statusFilter: StatusFilter,
-): SkillInfo[] {
-  switch (statusFilter) {
-    case "symlinked":
-      return skills.filter((skill) => skill.is_symlink);
-    case "local":
-      return skills.filter((skill) => !skill.is_symlink);
-    default:
-      return skills;
+export function buildSidebarCounts(skills: SkillInfo[]): ReadonlyMap<string, number> {
+  const sources = new Set<string>();
+  const shared = new Set<string>();
+  const counts = new Map<string, number>();
+  for (const skill of skills) {
+    if (skill.agent !== "Bin") sources.add(sourceKey(skill));
+    if (skill.agent === "Shared Library") shared.add(sourceKey(skill));
+    else counts.set(skill.agent, (counts.get(skill.agent) ?? 0) + 1);
   }
+  counts.set("all", sources.size);
+  counts.set("Shared Library", shared.size);
+  return counts;
+}
+
+function groupSources(skills: SkillInfo[], sharedOnly: boolean): SkillInfo[] {
+  // Map preserves the first scan position, even if a later row is the preferred source.
+  const groups = new Map<string, { source: SkillInfo; linked: boolean }>();
+  for (const skill of skills) {
+    if (skill.agent === "Bin") continue;
+    const key = sourceKey(skill);
+    const group = groups.get(key);
+    if (!group) {
+      groups.set(key, { source: skill, linked: skill.is_symlink });
+      continue;
+    }
+    group.linked ||= skill.is_symlink;
+    const current = group.source;
+    const shared = skill.agent === "Shared Library";
+    const currentShared = current.agent === "Shared Library";
+    // Shared Library always shows its own first entry. All prefers a local
+    // Shared entry, then another local install, then the first alias.
+    const prefer = sharedOnly
+      ? shared && !currentShared
+      : !skill.is_symlink && (current.is_symlink || (shared && !currentShared));
+    if (prefer) group.source = skill;
+  }
+
+  const rows: SkillInfo[] = [];
+  for (const { source, linked } of groups.values()) {
+    if (sharedOnly && source.agent !== "Shared Library") continue;
+    rows.push(source.is_symlink === linked ? source : { ...source, is_symlink: linked });
+  }
+  return rows;
 }
 
 function getSharedCategorySlug(skill: SkillInfo): string {
@@ -158,92 +125,24 @@ export function buildSkillPresentation(
   statusFilter: StatusFilter = "all",
   selectedSharedCategories: ReadonlySet<string> = new Set<string>(),
 ): SkillPresentation {
-  const presentationSkills =
-    agentFilter === "Bin"
-      ? skills
-      : skills.filter((skill) => skill.agent !== "Bin");
-  const groups = buildGroups(presentationSkills);
-  const emptySharedCategoryGroups: SharedCategoryPresentation[] = [];
-  const emptySharedCategoryCounts: SharedCategoryCount[] = [];
+  const sharedOnly = agentFilter === "Shared Library";
+  const rows = sharedOnly || agentFilter === "all"
+    ? groupSources(skills, sharedOnly)
+    : skills.filter((skill) => skill.agent === agentFilter);
+  const statusCounts = getStatusCounts(rows);
+  const visible = applyStatusFilter(rows, statusFilter);
 
-  if (agentFilter === "Shared Library") {
-    const presentedSharedSkills = groups
-      .filter((group) =>
-        group.skills.some((skill) => skill.agent === "Shared Library"),
-      )
-      .map((group) => presentSharedLibraryGroup(group.skills));
-    const statusCounts = getFallbackStatusCounts(presentedSharedSkills);
-    const statusFilteredSharedSkills = filterSkillsByStatus(
-      presentedSharedSkills,
-      statusFilter,
-    );
-    const sharedCategoryCounts = buildSharedCategoryCounts(statusFilteredSharedSkills);
-    const sharedCategoryGroups = buildSharedCategoryGroups(statusFilteredSharedSkills);
-    const visibleSharedCategoryGroups = sharedCategoryGroups.filter(
-      (group) =>
-        selectedSharedCategories.size === 0 ||
-        selectedSharedCategories.has(group.slug),
-    );
-
-    return {
-      skills: visibleSharedCategoryGroups.flatMap((group) => group.skills),
-      statusCounts,
-      sharedCategoryGroups: visibleSharedCategoryGroups,
-      sharedCategoryCounts,
-    };
+  if (!sharedOnly) {
+    return { skills: visible, statusCounts, sharedCategoryGroups: [], sharedCategoryCounts: [] };
   }
 
-  const agentScopedSkills =
-    agentFilter === "all"
-      ? presentationSkills
-      : presentationSkills.filter((skill) => skill.agent === agentFilter);
-
-  if (agentFilter !== "all") {
-    const presentedAgentSkills = agentScopedSkills;
-    const statusCounts = getFallbackStatusCounts(presentedAgentSkills);
-    return {
-      skills: filterSkillsByStatus(presentedAgentSkills, statusFilter),
-      statusCounts,
-      sharedCategoryGroups: emptySharedCategoryGroups,
-      sharedCategoryCounts: emptySharedCategoryCounts,
-    };
-  }
-
-  const presentedAll = groups.map((group) => presentGroup(group.skills));
-  const presentedSymlinked = groups
-    .filter((group) => isSharedBackedGroup(group.skills))
-    .map((group) => presentGroup(group.skills));
-  const presentedLocal = groups
-    .filter((group) => !isSharedBackedGroup(group.skills))
-    .map((group) => presentGroup(group.skills));
-
-  const statusCounts: StatusCounts = {
-    all: presentedAll.length,
-    symlinked: presentedSymlinked.length,
-    local: presentedLocal.length,
+  const sharedCategoryGroups = buildSharedCategoryGroups(visible).filter(
+    (group) => selectedSharedCategories.size === 0 || selectedSharedCategories.has(group.slug),
+  );
+  return {
+    skills: sharedCategoryGroups.flatMap((group) => group.skills),
+    statusCounts,
+    sharedCategoryGroups,
+    sharedCategoryCounts: buildSharedCategoryCounts(visible),
   };
-
-  switch (statusFilter) {
-    case "symlinked":
-      return {
-        skills: presentedSymlinked,
-        statusCounts,
-        sharedCategoryGroups: emptySharedCategoryGroups,
-        sharedCategoryCounts: emptySharedCategoryCounts,
-      };
-    case "local":
-      return {
-        skills: presentedLocal,
-        statusCounts,
-        sharedCategoryGroups: emptySharedCategoryGroups,
-        sharedCategoryCounts: emptySharedCategoryCounts,
-      };
-    default:
-      return {
-        skills: presentedAll,
-        statusCounts,
-        sharedCategoryGroups: emptySharedCategoryGroups,
-        sharedCategoryCounts: emptySharedCategoryCounts,
-      };
-  }
 }

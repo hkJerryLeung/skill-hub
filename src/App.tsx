@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { confirm as confirmDialog, open } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
@@ -38,6 +38,7 @@ import {
   toggleStatusFilter,
   type StatusFilter,
 } from "./lib/skillFilters";
+import { buildSidebarCounts } from "./lib/skillListPresentation";
 import { buildBrowserSkillPresentation } from "./lib/skillBrowserPresentation";
 import { getSkillId } from "./lib/skillIdentity";
 import { type SkillInfo } from "./lib/skillTypes";
@@ -1648,12 +1649,9 @@ function App() {
     statusCounts,
     sharedCategoryGroups,
     sharedCategoryCounts,
-  } = buildBrowserSkillPresentation(
-    skills,
-    filter,
-    search,
-    statusFilter,
-    filter === "Shared Library" ? selectedSharedCategories : new Set<string>(),
+  } = useMemo(
+    () => buildBrowserSkillPresentation(skills, filter, search, statusFilter, selectedSharedCategories),
+    [skills, filter, search, statusFilter, selectedSharedCategories],
   );
 
   useEffect(() => {
@@ -1667,10 +1665,8 @@ function App() {
     });
   }, [sharedCategoryGroups]);
 
-  const countByAgent = (agent: string) =>
-    agent === "all"
-      ? skills.filter((skill) => skill.agent !== "Bin").length
-      : skills.filter((skill) => skill.agent === agent).length;
+  const sidebarCounts = useMemo(() => buildSidebarCounts(skills), [skills]);
+  const countByAgent = (agent: string) => sidebarCounts.get(agent) ?? 0;
 
   const topbarRefreshState = getTopbarRefreshState({
     loading,

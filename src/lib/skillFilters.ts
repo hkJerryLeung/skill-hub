@@ -30,9 +30,7 @@ export function applyStatusFilter(
 }
 
 export function getStatusCounts(skills: SkillInfo[]): StatusCounts {
-  return {
-    all: skills.length,
-    symlinked: skills.filter((skill) => skill.is_symlink).length,
-    local: skills.filter((skill) => !skill.is_symlink).length,
-  };
+  let linked = 0;
+  for (const skill of skills) if (skill.is_symlink) linked++;
+  return { all: skills.length, symlinked: linked, local: skills.length - linked };
 }
