@@ -97,39 +97,71 @@ fn parse_skill_gate_metadata(content: &str) -> SkillGateMetadata {
         .unwrap_or_default()
 }
 
-fn read_skill_gate_metadata(skill_dir: &Path) -> SkillGateMetadata {
-    let metadata_path = skill_dir.join(SKILL_GATE_METADATA_FILE);
-    let legacy_metadata_path = skill_dir.join(LEGACY_SKILL_HUB_METADATA_FILE);
-    let content = match fs::read_to_string(&metadata_path) {
-        Ok(content) => content,
-        Err(_) => match fs::read_to_string(&legacy_metadata_path) {
-            Ok(content) => content,
-            Err(_) => return SkillGateMetadata::default(),
-        },
-    };
+/// Prefer the current document. A missing file can fall back to a legacy
+/// one. An unreadable document needs review before changing this skill.
+fn metadata_document(dir: &Path) -> Result<Option<String>, String> {
+    use std::io::Read;
+    const LIMIT: u64 = 1024 * 1024;
+    for name in [SKILL_GATE_METADATA_FILE, LEGACY_SKILL_HUB_METADATA_FILE] {
+        let path = dir.join(name);
+        match fs::symlink_metadata(&path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("Cannot inspect '{}': {err}", path.display())),
+            Ok(entry) if !entry.is_file() => {
+                return Err(format!(
+                    "Expected regular skill metadata at '{}'",
+                    path.display()
+                ));
+            }
+            Ok(_) => {}
+        }
+        let mut content = String::new();
+        fs::File::open(&path)
+            .and_then(|file| file.take(LIMIT + 1).read_to_string(&mut content))
+            .map_err(|err| format!("Cannot read '{}': {err}", path.display()))?;
+        if content.len() as u64 > LIMIT {
+            return Err(format!(
+                "Skill metadata exceeds 1 MiB at '{}'",
+                path.display()
+            ));
+        }
+        return Ok(Some(content));
+    }
+    Ok(None)
+}
 
-    parse_skill_gate_metadata(&content)
+fn read_skill_gate_metadata(skill_dir: &Path) -> SkillGateMetadata {
+    metadata_document(skill_dir)
+        .ok()
+        .flatten()
+        .map(|text| parse_skill_gate_metadata(&text))
+        .unwrap_or_default()
+}
+
+type MetadataFields = serde_json::Map<String, serde_json::Value>;
+
+fn editable_metadata(skill_dir: &Path) -> Result<MetadataFields, String> {
+    match metadata_document(skill_dir)? {
+        Some(content) => serde_json::from_str(&content)
+            .map_err(|err| format!("Check skill metadata in '{}': {err}", skill_dir.display())),
+        None => Ok(MetadataFields::new()),
+    }
 }
 
 fn write_skill_gate_metadata(skill_dir: &Path, metadata: &SkillGateMetadata) -> Result<(), String> {
-    let metadata_path = skill_dir.join(SKILL_GATE_METADATA_FILE);
-    let legacy_metadata_path = skill_dir.join(LEGACY_SKILL_HUB_METADATA_FILE);
-    let json = serde_json::to_string_pretty(metadata)
-        .map_err(|error| format!("Failed to serialize skill metadata: {}", error))?;
-
-    fs::write(&metadata_path, json).map_err(|error| {
-        format!(
-            "Failed to write skill metadata '{}': {}",
-            metadata_path.display(),
-            error
-        )
-    })?;
-
-    if legacy_metadata_path.exists() {
-        let _ = fs::remove_file(&legacy_metadata_path);
+    let mut fields = editable_metadata(skill_dir)?;
+    let update = serde_json::to_value(&metadata.category_assignment)
+        .map_err(|err| format!("Cannot serialize category assignment: {err}"))?;
+    let saved = fields
+        .entry("category_assignment")
+        .or_insert(serde_json::Value::Null);
+    match (saved, update) {
+        (serde_json::Value::Object(current), serde_json::Value::Object(new)) => current.extend(new),
+        (current, new) => *current = new,
     }
-
-    Ok(())
+    // Keep any legacy file available for recovery and write only the
+    // current document. The next scan prefers the current file.
+    settings::save_private_json(&skill_dir.join(SKILL_GATE_METADATA_FILE), &fields)
 }
 
 fn write_category_assignment(
@@ -1300,6 +1332,7 @@ fn ensure_skill_in_shared_library(
     category: Option<&str>,
 ) -> Result<PathBuf, String> {
     require_unmanaged(source_path)?;
+    editable_metadata(source_path)?;
     let shared_root = get_shared_library_root()?;
     let canonical_source = fs::canonicalize(source_path).map_err(|e| {
         format!(
@@ -1576,6 +1609,7 @@ fn move_shared_skill_to_category_with_assignment(
         ));
     }
 
+    editable_metadata(&canonical_current_path)?;
     let skill_name = canonical_current_path
         .file_name()
         .ok_or("Invalid shared skill path")?
@@ -1710,7 +1744,7 @@ pub fn auto_categorize_shared_skills(
             continue;
         }
 
-        if managed_location(&skill_dir) {
+        if managed_location(&skill_dir) || editable_metadata(&skill_dir).is_err() {
             failed += 1;
             continue;
         }
@@ -2001,6 +2035,7 @@ fn restore_bin_skill_to_shared_category_with_assignment(
 
     require_unmanaged(source)?;
     require_unmanaged(&target_dir)?;
+    editable_metadata(source)?;
     fs::create_dir_all(&target_dir)
         .map_err(|error| format!("Failed to create shared category dir: {}", error))?;
 
@@ -4126,6 +4161,77 @@ body"#,
                 shared_skill.join(SKILL_GATE_METADATA_FILE).exists(),
                 "shared install should write sidecar metadata"
             );
+        });
+    }
+
+    #[test]
+    fn category_updates_preserve_custom_fields_in_current_and_legacy_documents() {
+        with_temp_home(|home| {
+            for (index, file) in [SKILL_GATE_METADATA_FILE, LEGACY_SKILL_HUB_METADATA_FILE]
+                .iter()
+                .enumerate()
+            {
+                let skill = home.join("SharedSkills").join(format!("item-{index}"));
+                create_skill(&skill);
+                fs::write(
+                    skill.join(file),
+                    r#"{"custom":{"label":"保留"},"category_assignment":{"origin":"manual-list"}}"#,
+                )
+                .unwrap();
+                move_shared_skill_to_category(skill.to_str().unwrap(), "data-analysis").unwrap();
+                let dest = home
+                    .join("SharedSkills/data-analysis")
+                    .join(format!("item-{index}"));
+                let record: serde_json::Value =
+                    serde_json::from_slice(&fs::read(dest.join(SKILL_GATE_METADATA_FILE)).unwrap())
+                        .unwrap();
+                assert_eq!(record["custom"]["label"], "保留");
+                assert_eq!(record["category_assignment"]["origin"], "manual-list");
+                assert_eq!(record["category_assignment"]["slug"], "data-analysis");
+                assert_eq!(record["category_assignment"]["mode"], "manual");
+            }
+        });
+    }
+
+    #[test]
+    fn category_invalid_metadata_is_preserved_before_a_move_or_restore() {
+        with_temp_home(|home| {
+            for skill in [
+                home.join("SharedSkills/item"),
+                home.join(".codex/skills/item"),
+                get_bin_root().unwrap().join("item"),
+            ] {
+                create_skill(&skill);
+                let metadata = skill.join(SKILL_GATE_METADATA_FILE);
+                fs::write(&metadata, "{").unwrap();
+                assert!(install_skill_to_shared_category(
+                    skill.to_str().unwrap(),
+                    "business-marketing"
+                )
+                .is_err());
+                assert_eq!(fs::read_to_string(metadata).unwrap(), "{");
+                assert!(skill.join("SKILL.md").exists());
+                assert!(!skill.is_symlink());
+                assert!(!home.join("SharedSkills/business-marketing/item").exists());
+            }
+        });
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn category_linked_metadata_never_overwrites_a_separate_document() {
+        with_temp_home(|home| {
+            let skill = home.join("SharedSkills/item");
+            create_skill(&skill);
+            let note = home.join("other-document.json");
+            fs::write(&note, r#"{"owner":"fixture"}"#).unwrap();
+            std::os::unix::fs::symlink(&note, skill.join(SKILL_GATE_METADATA_FILE)).unwrap();
+            assert!(
+                move_shared_skill_to_category(skill.to_str().unwrap(), "creative-media").is_err()
+            );
+            assert_eq!(fs::read_to_string(&note).unwrap(), r#"{"owner":"fixture"}"#);
+            assert!(skill.join(SKILL_GATE_METADATA_FILE).is_symlink());
+            assert!(skill.join("SKILL.md").exists());
         });
     }
 
