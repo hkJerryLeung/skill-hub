@@ -485,7 +485,7 @@ fn strip_html(value: &str) -> String {
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .split('<')
-        .map(|segment| segment.split('>').last().unwrap_or_default())
+        .map(|segment| segment.rsplit('>').next().unwrap_or_default())
         .collect::<Vec<_>>()
         .join(" ")
         .split_whitespace()

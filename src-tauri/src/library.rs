@@ -4,6 +4,7 @@ use crate::preview::PreviewRoots;
 use std::sync::Arc;
 use tauri::async_runtime::{spawn_blocking, Mutex};
 
+#[cfg_attr(not(test), derive(Default))]
 pub(crate) struct Library {
     pub previews: Arc<PreviewRoots>,
     changes: Arc<Mutex<()>>,
@@ -11,12 +12,12 @@ pub(crate) struct Library {
     home: Option<std::path::PathBuf>,
 }
 
+#[cfg(test)]
 impl Default for Library {
     fn default() -> Self {
         Self {
             previews: Arc::default(),
             changes: Arc::default(),
-            #[cfg(test)]
             home: crate::settings::home_dir(),
         }
     }
