@@ -43,23 +43,28 @@ async fn read_skill_preview(
     relative_path: String,
     library: State<'_, Library>,
 ) -> Result<tauri::ipc::Response, String> {
-    let expected = library.previews.lookup(&skill_path)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        preview::read(skill_path.as_ref(), &expected, relative_path.as_ref())
-            .map(tauri::ipc::Response::new)
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    library
+        .previews
+        .inspect(skill_path, move |skill, expected| {
+            preview::read(skill, expected, relative_path.as_ref()).map(tauri::ipc::Response::new)
+        })
+        .await
 }
 
 #[tauri::command]
-fn read_skill_content(skill_path: String) -> Result<String, String> {
-    scanner::read_skill_content(&skill_path)
+async fn read_skill_content(
+    skill_path: String,
+    library: State<'_, Library>,
+) -> Result<String, String> {
+    library.previews.inspect(skill_path, preview::content).await
 }
 
 #[tauri::command]
-fn list_skill_files(skill_path: String) -> Vec<String> {
-    scanner::list_skill_files(&skill_path)
+async fn list_skill_files(
+    skill_path: String,
+    library: State<'_, Library>,
+) -> Result<Vec<String>, String> {
+    library.previews.inspect(skill_path, preview::files).await
 }
 
 #[tauri::command]

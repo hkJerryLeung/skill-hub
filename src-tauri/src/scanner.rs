@@ -999,49 +999,6 @@ fn scan_and_repair(configs: &[AgentConfig], bin_root: &Path) -> Vec<SkillInfo> {
     }
 }
 
-/// Read the full content of a skill's SKILL.md
-pub fn read_skill_content(skill_path: &str) -> Result<String, String> {
-    let path = Path::new(skill_path).join("SKILL.md");
-    fs::read_to_string(&path).map_err(|e| format!("Failed to read SKILL.md: {}", e))
-}
-
-/// List files in a skill directory
-pub fn list_skill_files(skill_path: &str) -> Vec<String> {
-    let path = Path::new(skill_path);
-    let mut files = Vec::new();
-
-    collect_skill_files(path, path, &mut files);
-
-    files.sort();
-    files
-}
-
-fn collect_skill_files(root: &Path, dir: &Path, files: &mut Vec<String>) {
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-
-            if file_type.is_dir() {
-                collect_skill_files(root, &path, files);
-                continue;
-            }
-
-            if !file_type.is_file() {
-                continue;
-            }
-
-            let Ok(relative_path) = path.strip_prefix(root) else {
-                continue;
-            };
-            let normalized_path = relative_path.to_string_lossy().replace('\\', "/");
-            files.push(format!("📄 {}", normalized_path));
-        }
-    }
-}
-
 /// Get available agent targets for installation
 pub fn get_agent_paths() -> Vec<AgentTarget> {
     let Ok(settings) = settings::load_settings() else {
@@ -2472,12 +2429,22 @@ mod tests {
             create_skill(&skill);
             let payload = [0, 1, 128, 255];
             fs::write(skill.join("image.png"), payload).unwrap();
+            for dir in [".git", "node_modules", "refs/__pycache__", "refs/文件"] {
+                fs::create_dir_all(skill.join(dir)).unwrap();
+                fs::write(skill.join(dir).join("notes.txt"), "fixture").unwrap();
+            }
+            fs::write(skill.join(".env"), "private").unwrap();
+            let unrelated = home.join("unrelated");
+            create_skill(&unrelated);
+            symlink_dir(&unrelated, &skill.join("ref-link"));
 
             let app = mock_builder()
                 .manage(Library::default())
                 .invoke_handler(tauri::generate_handler![
                     crate::scan_skills,
                     crate::read_skill_preview,
+                    crate::read_skill_content,
+                    crate::list_skill_files,
                     crate::move_skill_to_bin,
                     crate::batch_migrate_skills
                 ])
@@ -2515,7 +2482,30 @@ mod tests {
                 )
             };
             assert!(preview().is_err());
+            let detail = |cmd: &str| invoke(cmd, serde_json::json!({"skillPath": skill}));
+            for cmd in ["read_skill_content", "list_skill_files"] {
+                assert!(detail(cmd).is_err(), "unscanned {cmd}");
+            }
             invoke("scan_skills", serde_json::json!({})).unwrap();
+            for cmd in ["read_skill_content", "list_skill_files"] {
+                assert!(invoke(cmd, serde_json::json!({"skillPath": unrelated})).is_err());
+            }
+            let content: String = detail("read_skill_content").unwrap().deserialize().unwrap();
+            assert!(content.contains("test skill"));
+            let files: Vec<String> = detail("list_skill_files").unwrap().deserialize().unwrap();
+            assert_eq!(
+                files,
+                ["📄 SKILL.md", "📄 image.png", "📄 refs/文件/notes.txt"]
+            );
+            let large = fs::File::create(skill.join("SKILL.md")).unwrap();
+            large.set_len(2 * 1024 * 1024 + 1).unwrap();
+            drop(large);
+            assert!(detail("read_skill_content")
+                .unwrap_err()
+                .to_string()
+                .contains("Too large"));
+            assert!(detail("list_skill_files").is_ok());
+            fs::write(skill.join("SKILL.md"), &content).unwrap();
             let InvokeResponseBody::Raw(received) = preview().unwrap() else {
                 panic!("A preview should use the binary channel");
             };
@@ -2525,6 +2515,8 @@ mod tests {
             invoke("scan_skills", serde_json::json!({})).unwrap();
             fs::rename(&moved, &skill).unwrap();
             assert!(preview().is_err());
+            assert!(detail("read_skill_content").is_err());
+            assert!(detail("list_skill_files").is_err());
             invoke("scan_skills", serde_json::json!({})).unwrap();
             invoke("move_skill_to_bin", serde_json::json!({"skillPath": skill})).unwrap();
             assert!(!skill.exists());
