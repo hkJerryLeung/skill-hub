@@ -135,6 +135,8 @@ const getLocalScoutRecommendationKey = (recommendation: SkillScoutRecommendation
 function App() {
   const [skills, setSkills] = useState<SkillInfo[]>([]);
   const [loading, setLoading] = useState(true);
+  const [startupError, setStartupError] = useState<string | null>(null);
+  const [startupAttempt, setStartupAttempt] = useState(0);
   const [filter, setFilter] = useState<AgentFilter>("all");
   const [selectedSharedCategories, setSelectedSharedCategories] = useState<Set<string>>(new Set());
   const [collapsedSharedCategories, setCollapsedSharedCategories] = useState<Set<string>>(new Set());
@@ -182,6 +184,9 @@ function App() {
   const [dragDebug, setDragDebug] = useState("idle");
   const [dragPreview, setDragPreview] = useState<{ x: number; y: number; count: number } | null>(null);
   const detailRequestIdRef = useRef(0);
+  const selectedSkillRef = useRef<SkillInfo | null>(null);
+  const scanRequestIdRef = useRef(0);
+  const metaRequestIdRef = useRef(0);
   const currentDropTargetRef = useRef<DragSidebarTarget | null>(null);
   const dropHandledRef = useRef(false);
   const migrationInFlightRef = useRef(false);
@@ -211,8 +216,13 @@ function App() {
 
   const showToast = (message: string, type: "success" | "error") => {
     setToast({ message, type });
-    setTimeout(() => setToast(null), 3000);
   };
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), 3000);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
 
   const closeContextMenu = () => {
     setContextMenu(null);
@@ -266,14 +276,19 @@ function App() {
   };
 
   const refreshSkills = async (options?: { reloadSelected?: boolean }) => {
+    const requestId = ++scanRequestIdRef.current;
+    const detailId = detailRequestIdRef.current;
+    const current = selectedSkillRef.current;
     setLoading(true);
     try {
       const nextSkills = await invoke<SkillInfo[]>("scan_skills");
+      if (requestId !== scanRequestIdRef.current) return false;
       setSkills(nextSkills);
-      if (options?.reloadSelected && selected) {
+      if (options?.reloadSelected && current && detailId === detailRequestIdRef.current) {
         const nextSelected =
-          nextSkills.find((skill) => skill.path === selected.path) ??
-          nextSkills.find((skill) => skill.canonical_path === selected.canonical_path);
+          nextSkills.find((skill) => skill.path === current.path) ??
+          nextSkills.find((skill) => skill.agent === current.agent &&
+            current.canonical_path && skill.canonical_path === current.canonical_path);
 
         if (nextSelected) {
           await openDetail(nextSelected);
@@ -281,28 +296,39 @@ function App() {
           closeDetail();
         }
       }
+      return requestId === scanRequestIdRef.current;
     } catch (error) {
-      console.error(error);
+      if (requestId === scanRequestIdRef.current) {
+        showToast(`Could not refresh skills. ${String(error)}`, "error");
+      }
+      return false;
     } finally {
-      setLoading(false);
+      if (requestId === scanRequestIdRef.current) setLoading(false);
     }
   };
 
   const refreshMeta = async () => {
+    const requestId = ++metaRequestIdRef.current;
     try {
       const [nextTargets, nextInfo] = await Promise.all([
         invoke<AgentTarget[]>("get_agent_targets"),
         invoke<AppInfo>("get_app_info"),
       ]);
+      if (requestId !== metaRequestIdRef.current) return false;
       setTargets(nextTargets);
       setAppInfo(nextInfo);
+      return true;
     } catch (error) {
-      console.error(error);
+      if (requestId === metaRequestIdRef.current) {
+        showToast(`Could not refresh agent details. ${String(error)}`, "error");
+      }
+      return false;
     }
   };
 
   const closeDetail = () => {
     detailRequestIdRef.current += 1;
+    selectedSkillRef.current = null;
     setSelected(null);
     setSkillContent("");
     setSkillFiles([]);
@@ -311,7 +337,10 @@ function App() {
 
   const openDetail = async (skill: SkillInfo) => {
     const requestId = ++detailRequestIdRef.current;
+    selectedSkillRef.current = skill;
     setSelected(skill);
+    setSkillContent("");
+    setSkillFiles([]);
     setContentLoading(true);
     try {
       const [content, files] = await Promise.all([
@@ -377,57 +406,66 @@ function App() {
 
     const loadInitialData = async () => {
       setLoading(true);
-      try {
-        const [
-          nextSkills,
-          nextTargets,
-          nextSettings,
-          nextDefaults,
-          nextSession,
-          nextInfo,
-        ] = await Promise.all([
-          invoke<SkillInfo[]>("scan_skills"),
-          invoke<AgentTarget[]>("get_agent_targets"),
-          invoke<AppSettings>("get_app_settings"),
-          invoke<AppSettings>("get_default_app_settings"),
-          invoke<SessionStatePayload>("get_browser_session_state"),
-          invoke<AppInfo>("get_app_info"),
-        ]);
+      // Skip a cancelled Strict Mode mount before invoking the native scan.
+      await Promise.resolve();
+      if (!isActive) return;
+      const [scan, agents, settings, defaults, session, info] = await Promise.allSettled([
+        invoke<SkillInfo[]>("scan_skills"),
+        invoke<AgentTarget[]>("get_agent_targets"),
+        invoke<AppSettings>("get_app_settings"),
+        invoke<AppSettings>("get_default_app_settings"),
+        invoke<SessionStatePayload>("get_browser_session_state"),
+        invoke<AppInfo>("get_app_info"),
+      ]);
 
-        if (!isActive) return;
-
-        const initialBrowserState = resolveInitialBrowserState(nextSettings, {
-          filter: nextSession.filter,
-          search: nextSession.search,
-          statusFilter: nextSession.status_filter,
-        });
-
-        setSkills(nextSkills);
-        setTargets(nextTargets);
-        setAppSettings(nextSettings);
-        setSettingsDraft(nextSettings);
-        setDefaultSettings(nextDefaults);
-        setAppInfo(nextInfo);
-        setFilter(initialBrowserState.filter);
-        setSearch(initialBrowserState.search);
-        setStatusFilter(initialBrowserState.statusFilter);
-        applyDocumentSettings(nextSettings);
-        bootstrapCompleteRef.current = true;
-      } catch (error) {
-        console.error(error);
-      } finally {
-        if (isActive) {
-          setLoading(false);
-        }
+      if (!isActive) return;
+      setLoading(false);
+      if (settings.status === "rejected") {
+        // Never make placeholder settings editable over an unreadable file.
+        setStartupError(String(settings.reason));
+        return;
       }
+      setStartupError(null);
+      const browser = resolveInitialBrowserState(
+        settings.value,
+        session.status === "fulfilled"
+          ? {
+              filter: session.value.filter,
+              search: session.value.search,
+              statusFilter: session.value.status_filter,
+            }
+          : null,
+      );
+      const unavailable: string[] = [];
+      if (scan.status === "fulfilled") setSkills(scan.value);
+      else unavailable.push("skills");
+      if (agents.status === "fulfilled") setTargets(agents.value);
+      else unavailable.push("agents");
+      if (defaults.status === "fulfilled") setDefaultSettings(defaults.value);
+      else unavailable.push("default settings");
+      if (info.status === "fulfilled") setAppInfo(info.value);
+      else unavailable.push("app information");
+      if (session.status === "rejected") unavailable.push("the last session");
+      if (unavailable.length) {
+        showToast("Could not load " + unavailable.join(", ") + ".", "error");
+      }
+
+      setAppSettings(settings.value);
+      setSettingsDraft(settings.value);
+      setFilter(browser.filter);
+      setSearch(browser.search);
+      setStatusFilter(browser.statusFilter);
+      applyDocumentSettings(settings.value);
+      // Leave a damaged session intact so the owner can recover it.
+      bootstrapCompleteRef.current = session.status === "fulfilled";
     };
 
-    loadInitialData();
+    void loadInitialData();
 
     return () => {
       isActive = false;
     };
-  }, []);
+  }, [startupAttempt]);
 
   useEffect(() => {
     if (!appSettings) return;
@@ -1248,10 +1286,14 @@ function App() {
       const reconcileMessage = sharedPathChanged
         ? await invoke<string>("reconcile_shared_library_targets")
         : null;
-      await Promise.all([
+      const [scanned, metadataLoaded] = await Promise.all([
         refreshSkills({ reloadSelected: !!selected }),
         refreshMeta(),
       ]);
+      if (!scanned || !metadataLoaded) {
+        setSettingsError("Settings saved. Refresh the library to see all changes.");
+        return;
+      }
       showToast(
         reconcileMessage ? `Settings saved. ${reconcileMessage}` : "Settings saved",
         "success",
@@ -1284,11 +1326,11 @@ function App() {
   };
 
   const handleRescan = async () => {
-    await Promise.all([
+    const [scanned, metadataLoaded] = await Promise.all([
       refreshSkills({ reloadSelected: !!selected }),
       refreshMeta(),
     ]);
-    showToast("Skill scan refreshed", "success");
+    if (scanned && metadataLoaded) showToast("Skill scan refreshed", "success");
   };
 
   const handleCheckForAppUpdate = async () => {
@@ -1634,6 +1676,27 @@ function App() {
     loading,
   });
 
+  if (startupError !== null) {
+    return (
+      <main className="empty-state" role="alert">
+        <h3>Could not open settings</h3>
+        <p>{startupError}</p>
+        <button
+          className="market-btn"
+          type="button"
+          disabled={loading}
+          onClick={() => setStartupAttempt((attempt) => attempt + 1)}
+        >
+          Retry
+        </button>
+      </main>
+    );
+  }
+
+  if (!appSettings) {
+    return <main className="loading-container" role="status">Opening library...</main>;
+  }
+
   return (
     <div style={{ display: "flex", height: "100vh", width: "100vw" }}>
       {selectionBox && localBrowserOpen && <div style={getBoxStyle(selectionBox)} />}
@@ -1861,7 +1924,11 @@ function App() {
         />
       )}
 
-      {toast && <div className={`toast ${toast.type}`}>{toast.message}</div>}
+      {toast && (
+        <div className={`toast ${toast.type}`} role={toast.type === "error" ? "alert" : "status"}>
+          {toast.message}
+        </div>
+      )}
     </div>
   );
 }
