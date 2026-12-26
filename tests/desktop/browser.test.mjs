@@ -1,0 +1,177 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { chromium, webkit } from "playwright";
+import { withDesktop } from "./fixture.mjs";
+
+const detect = "detect_local_skill_models";
+const chat = "chat_with_local_skill_scout";
+const model = { id: "fixture", provider: "ollama", provider_label: "Ollama", base_url: "http://localhost:11434", model: "detected" };
+const desktop = { width: 1100, height: 720 };
+
+for (const engine of [chromium, webkit]) {
+  test(engine.name(), async (suite) => {
+    const browser = await engine.launch();
+    suite.after(() => browser.close());
+    const check = (title, options, run) => suite.test(title, () => withDesktop(browser, options, run));
+
+    for (const size of [{ theme: "light" }, desktop]) {
+      await check("library and category menu fit at " + (size.width ?? 800), size, async ({ page, button }) => {
+        const count = page.locator('[data-agent-key="all"] .badge');
+        assert.equal(await count.innerText(), "2");
+        assert.equal(await page.locator(".skill-card").count(), 2);
+        assert.ok(await page.locator(".skill-grid-container").evaluate((n) => n.scrollWidth <= n.clientWidth));
+        assert.ok(await button("Settings").evaluate((n) => n.getBoundingClientRect().bottom <= innerHeight));
+        await page.locator('[data-agent-key="Shared Library"]').click();
+        await button("Category Filter").click();
+        assert.ok(await page.locator(".category-filter-menu").evaluate((n) => {
+          const r = n.getBoundingClientRect();
+          return r.left >= document.querySelector("main").getBoundingClientRect().left &&
+            r.right <= innerWidth && r.bottom <= innerHeight;
+        }));
+        await page.keyboard.press("Escape");
+        await page.locator(".category-filter-menu").waitFor({ state: "hidden" });
+        assert.ok(await button("Category Filter").evaluate((n) => n === document.activeElement));
+      });
+    }
+
+    for (const outcome of ["empty", "error"]) {
+      await check("model discovery stops on " + outcome, {}, async ({ page, button, calls, settle }) => {
+        await button("AI Install").click();
+        await button("Model settings").click();
+        await button("Detecting...").waitFor();
+        await settle(detect, [], outcome === "error");
+        await button("Apply").click();
+        await page.locator(".market-error-note").waitFor();
+        assert.equal((await calls(detect)).length, 1);
+        await button("Model settings").click();
+        await button("Detect models").click();
+        await settle(detect, [model]);
+        await page.waitForFunction(() => document.querySelector('.ai-install-settings-dialog input[type="text"]').value === "detected");
+        assert.equal((await calls(detect)).length, 2);
+      });
+    }
+
+    await check("a slow detector preserves manual configuration and modal focus", {}, async ({ page, button, settle }) => {
+      await button("AI Install").click();
+      await button("Model settings").click();
+      const dialog = page.getByRole("dialog");
+      const url = dialog.locator('input[type="url"]');
+      const name = dialog.locator('input[type="text"]');
+      await url.fill("http://localhost:3030/v1");
+      await name.fill("custom");
+      await settle(detect, [model]);
+      await button("Detect models").waitFor();
+      assert.equal(await url.inputValue(), "http://localhost:3030/v1");
+      assert.equal(await name.inputValue(), "custom");
+      await button("Apply").focus();
+      await page.keyboard.press("Tab");
+      assert.ok(await dialog.evaluate((n) => n.contains(document.activeElement)));
+      await page.keyboard.press("Escape");
+      await dialog.waitFor({ state: "hidden" });
+      await page.waitForFunction(() => document.activeElement.textContent.includes("Model settings"));
+    });
+
+    await check("a failed follow-up cannot install the preceding answer", desktop, async ({ page, button, settle }) => {
+      await button("AI Install").click();
+      await settle(detect, [model]);
+      const input = page.getByPlaceholder("Message AI Install");
+      await input.fill("Find documentation");
+      await button("Ask").click();
+      await settle(chat, { message: "Example", recommendations: [{
+        title: "Example", github_url: "https://github.com/example/demo",
+        skill_name: null, reason: "Offline", confidence: 0.9,
+      }] });
+      const install = button("Install to Shared Library");
+      await install.waitFor();
+      await input.fill("Find another");
+      await button("Ask").click();
+      await install.waitFor({ state: "hidden" });
+      await settle(chat, null, true);
+      await page.locator(".market-error-note").waitFor();
+      assert.equal(await install.count(), 0);
+    });
+
+    for (const command of ["scan_skills", "get_agent_targets"]) {
+      await check("refresh recovers after a failed " + command, {}, async ({ page, button }) => {
+        await page.evaluate((cmd) => { window.mock.failed = cmd; }, command);
+        await button("Refresh current page").click();
+        await page.locator(".toast.error").waitFor();
+        assert.equal(await page.locator(".skill-card").count(), 2);
+        await page.evaluate(() => { window.mock.failed = null; });
+        await button("Refresh current page").click();
+        await page.locator(".toast.success").waitFor();
+      });
+    }
+
+    await check("unreadable session cannot hide the inventory or be overwritten", { broken: "get_browser_session_state" }, async ({ page, calls }) => {
+      await page.locator(".toast.error").waitFor();
+      assert.equal(await page.locator(".skill-card").count(), 2);
+      await page.getByPlaceholder("Search skills...").fill("Demo");
+      await page.waitForTimeout(350); // Beyond the 250ms session-save debounce.
+      assert.equal((await calls("save_browser_session_state")).length, 0);
+    });
+
+    await check("broken settings can be retried without editing defaults", { broken: "get_app_settings" }, async ({ page, button }) => {
+      await page.getByText("Could not open settings").waitFor();
+      await page.evaluate(() => { window.mock.failed = null; });
+      await button("Retry").click();
+      await page.locator(".skill-card").first().waitFor();
+    });
+
+    for (const action of ["filter", "escape", "blur", "leave"]) {
+      await check("drag to Bin with " + action, desktop, async ({ page, calls }) => {
+        const rows = page.locator(".skill-card");
+        await rows.nth(0).click({ modifiers: ["Shift"] });
+        await rows.nth(1).click({ modifiers: ["Shift"] });
+        assert.equal(await page.locator(".multi-selected").count(), 2);
+        if (action === "filter") {
+          await page.getByPlaceholder("Search skills...").fill("Demo");
+          await rows.nth(1).waitFor({ state: "detached" });
+        }
+        const card = await rows.first().boundingBox();
+        const bin = await page.locator('[data-agent-key="Bin"]').boundingBox();
+        await page.mouse.move(card.x + 24, card.y + 24);
+        await page.mouse.down();
+        await page.mouse.move(bin.x + 10, bin.y + 10, { steps: 5 });
+        await page.locator('[data-agent-key="Bin"].drag-over').waitFor();
+        if (action === "escape") await page.keyboard.press("Escape");
+        if (action === "blur") await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+        if (action === "leave") {
+          await page.evaluate(() => window.dispatchEvent(new MouseEvent("mouseup", { clientX: 500, clientY: 20 })));
+        }
+        await page.mouse.up();
+        await page.locator(".drag-over").waitFor({ state: "hidden" });
+        const messages = (await calls("plugin:dialog|message")).map((args) => args.message);
+        assert.deepEqual(messages, action === "filter" ? ["Move 1 skill to Bin?"] : []);
+        await rows.first().click();
+        await page.locator(".skill-flow-workspace").waitFor();
+      });
+    }
+
+    for (const file of ["test.png", "sample.html", "large.md"]) {
+      await check("keyboard open, preview and close " + file, { ...desktop, file }, async ({ page, calls }) => {
+        const row = page.locator(".skill-card").first();
+        await row.focus();
+        await page.keyboard.press("Enter");
+        const dialog = page.getByRole("dialog");
+        await dialog.waitFor();
+        assert.ok(await dialog.evaluate((n) => n.contains(document.activeElement)));
+        if (file === "test.png") {
+          await page.waitForFunction(() => document.querySelector(".skill-flow-file-preview-image")?.naturalWidth === 1);
+          assert.equal(await page.evaluate(() => window.mock.urls.size), 1);
+        } else if (file === "sample.html") {
+          assert.equal(await page.locator(".skill-flow-attachment pre").textContent(), "<b>Sample 文字</b>");
+          assert.equal(await page.locator(".skill-flow-attachment b, .skill-flow-attachment iframe").count(), 0);
+        } else {
+          await page.getByText("Too large to preview").waitFor();
+          assert.equal(await page.locator(".skill-flow-attachment button").innerText(), "Reveal");
+        }
+        assert.equal((await calls("read_skill_preview")).length, 1);
+        await page.keyboard.press("Escape");
+        await dialog.waitFor({ state: "hidden" });
+        await page.waitForFunction(() => window.mock.urls.size === 0);
+        assert.ok(await row.evaluate((n) => n === document.activeElement));
+      });
+    }
+  });
+}
