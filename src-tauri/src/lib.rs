@@ -2,11 +2,13 @@ mod categorizer;
 mod detached;
 pub mod local_scout;
 mod market;
+mod preview;
 mod scanner;
 mod settings;
 
 use local_scout::{LocalSkillModel, SkillScoutRequest, SkillScoutResponse};
 use market::RemoteMarketEntry;
+use preview::PreviewRoots;
 use scanner::{AgentTarget, SkillInfo};
 use settings::{AppInfo, AppSettings, BrowserSessionState};
 use tauri::{Manager, Runtime};
@@ -20,8 +22,25 @@ fn focus_main_window<R: Runtime>(app: &tauri::AppHandle<R>) {
 }
 
 #[tauri::command]
-fn scan_skills() -> Vec<SkillInfo> {
-    scanner::scan_all_skills()
+fn scan_skills(roots: tauri::State<'_, PreviewRoots>) -> Vec<SkillInfo> {
+    let skills = scanner::scan_all_skills();
+    roots.replace(&skills);
+    skills
+}
+
+#[tauri::command]
+async fn read_skill_preview(
+    skill_path: String,
+    relative_path: String,
+    roots: tauri::State<'_, PreviewRoots>,
+) -> Result<tauri::ipc::Response, String> {
+    let expected = roots.lookup(&skill_path)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        preview::read(skill_path.as_ref(), &expected, relative_path.as_ref())
+            .map(tauri::ipc::Response::new)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -158,6 +177,7 @@ fn auto_categorize_shared_skills(skill_paths: Vec<String>) -> Result<String, Str
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(PreviewRoots::default())
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             focus_main_window(app);
         }))
@@ -168,6 +188,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             scan_skills,
             read_skill_content,
+            read_skill_preview,
             list_skill_files,
             get_agent_targets,
             fetch_remote_market,

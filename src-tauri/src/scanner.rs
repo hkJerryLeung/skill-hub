@@ -2432,6 +2432,122 @@ mod tests {
     }
 
     #[test]
+    fn previews_use_only_visible_regular_files_in_the_scanned_source() {
+        with_temp_home(|home| {
+            let source = home.join("source");
+            create_skill(&source);
+            let root = fs::canonicalize(&source).unwrap();
+            let registration = home.join("registered-alias");
+            symlink_dir(&source, &registration);
+            let read = |file: &str| crate::preview::read(&registration, &root, Path::new(file));
+
+            fs::create_dir_all(source.join("文件")).unwrap();
+            fs::write(source.join("文件/demo.HTML"), "文字 <h1>Title</h1>").unwrap();
+            assert_eq!(
+                read("文件/demo.HTML").unwrap(),
+                "文字 <h1>Title</h1>".as_bytes()
+            );
+            fs::write(source.join("test.png"), [0, 128, 255]).unwrap();
+            assert_eq!(read("test.png").unwrap(), [0, 128, 255]);
+            fs::write(source.join("other.bin"), [1, 2]).unwrap();
+            fs::write(source.join(".state.json"), "{}").unwrap();
+            fs::write(home.join("outside.txt"), "unrelated").unwrap();
+            symlink_dir(home, &source.join("nested-link"));
+            for path in [
+                "other.bin",
+                ".state.json",
+                "../outside.txt",
+                "nested-link/outside.txt",
+                "absent.png",
+            ] {
+                assert!(read(path).is_err(), "{path}");
+            }
+            assert!(read(source.join("test.png").to_str().unwrap()).is_err());
+            fs::File::create(source.join("large.md"))
+                .unwrap()
+                .set_len(512 * 1024 + 1)
+                .unwrap();
+            fs::File::create(source.join("large.pdf"))
+                .unwrap()
+                .set_len(8 * 1024 * 1024 + 1)
+                .unwrap();
+            assert!(read("large.md").unwrap_err().contains("Too large"));
+            assert!(read("large.pdf").unwrap_err().contains("Too large"));
+            let other = home.join("other-skill");
+            create_skill(&other);
+            fs::write(other.join("test.png"), [5]).unwrap();
+            fs::rename(&registration, home.join("old-link")).unwrap();
+            symlink_dir(&other, &registration);
+            assert!(read("test.png").is_err());
+        });
+    }
+
+    #[test]
+    fn preview_command_returns_raw_bytes_only_after_scan_and_expires_on_rescan() {
+        use crate::PreviewRoots;
+        use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponseBody};
+        use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets};
+        use tauri::webview::InvokeRequest;
+        with_temp_home(|home| {
+            let skill = home.join(".codex/skills/example");
+            create_skill(&skill);
+            let payload = [0, 1, 128, 255];
+            fs::write(skill.join("image.png"), payload).unwrap();
+
+            let app = mock_builder()
+                .manage(PreviewRoots::default())
+                .invoke_handler(tauri::generate_handler![
+                    crate::scan_skills,
+                    crate::read_skill_preview
+                ])
+                .build(mock_context(noop_assets()))
+                .unwrap();
+            let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+                .build()
+                .unwrap();
+            let invoke = |name: &str, data| {
+                get_ipc_response(
+                    &window,
+                    InvokeRequest {
+                        cmd: name.to_string(),
+                        callback: CallbackFn(0),
+                        error: CallbackFn(1),
+                        body: InvokeBody::Json(data),
+                        url: if cfg!(any(windows, target_os = "android")) {
+                            "http://tauri.localhost"
+                        } else {
+                            "tauri://localhost"
+                        }
+                        .parse()
+                        .unwrap(),
+                        headers: Default::default(),
+                        invoke_key: tauri::test::INVOKE_KEY.to_string(),
+                    },
+                )
+            };
+            let preview = || {
+                invoke(
+                    "read_skill_preview",
+                    serde_json::json!({
+                        "skillPath": skill, "relativePath":"image.png",
+                    }),
+                )
+            };
+            assert!(preview().is_err());
+            invoke("scan_skills", serde_json::json!({})).unwrap();
+            let InvokeResponseBody::Raw(received) = preview().unwrap() else {
+                panic!("A preview should use the binary channel");
+            };
+            assert_eq!(received, payload);
+            let moved = home.join("retired");
+            fs::rename(&skill, &moved).unwrap();
+            invoke("scan_skills", serde_json::json!({})).unwrap();
+            fs::rename(&moved, &skill).unwrap();
+            assert!(preview().is_err());
+        });
+    }
+
+    #[test]
     fn codex_target_points_to_user_skills_directory() {
         with_temp_home(|home| {
             let codex_target = get_agent_paths()

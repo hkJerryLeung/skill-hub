@@ -17,8 +17,15 @@ assert.doesNotMatch(
 );
 assert.match(
   skillFlowSource,
-  /convertFileSrc/,
-  "Expected file branch nodes to create Tauri asset URLs for previews",
+  /invoke<ArrayBuffer>\("read_skill_preview"/,
+  "Expected preview reads to use the inventory-scoped native command",
+);
+assert.doesNotMatch(skillFlowSource, /convertFileSrc|dangerouslySetInnerHTML/);
+assert.match(skillFlowSource, /URL\.revokeObjectURL/);
+assert.match(
+  skillFlowSource,
+  /<pre[\s\S]*?\{preview\.text\}/,
+  "Code and text previews must remain literal text",
 );
 assert.match(
   skillFlowSource,

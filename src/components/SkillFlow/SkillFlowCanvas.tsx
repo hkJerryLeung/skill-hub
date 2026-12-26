@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Background,
   BackgroundVariant,
@@ -12,7 +12,7 @@ import {
   type NodeProps,
   useNodesState,
 } from "@xyflow/react";
-import { convertFileSrc } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 import "@xyflow/react/dist/style.css";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import type { SkillInfo } from "../../lib/skillTypes";
@@ -71,7 +71,7 @@ function SkillFlowNodeCard({ data }: NodeProps<SkillReactNode>) {
         {node.subtitle && <p>{node.subtitle}</p>}
       </div>
       {node.kind === "file" ? (
-        <FilePreview file={node.file} skillPath={skillPath} fallback={node.body} />
+        <FilePreview key={node.file?.relativePath} file={node.file} skillPath={skillPath} fallback={node.body} />
       ) : (
         <pre
           className="skill-flow-node-body nowheel nodrag nopan"
@@ -108,20 +108,17 @@ const joinSkillFilePath = (skillPath: string, relativePath: string) => {
   return `${basePath}/${filePath}`;
 };
 
-const getSkillFileAssetUrl = (skillPath: string, relativePath: string) => {
-  const filePath = joinSkillFilePath(skillPath, relativePath);
-  try {
-    return convertFileSrc(filePath);
-  } catch {
-    return filePath;
-  }
-};
+type Preview =
+  | { type: "text"; text: string }
+  | { type: "media"; url: string }
+  | { type: "error"; message: string };
 
-const isFramePreviewFile = (file: SkillFlowFile) =>
-  file.extension === "pdf" ||
-  file.kind === "text" ||
-  file.kind === "code" ||
-  file.kind === "data";
+const mediaType = (extension: string) => {
+  if (extension === "pdf") return "application/pdf";
+  if (extension === "svg") return "image/svg+xml";
+  if (extension === "jpg") return "image/jpeg";
+  return "image/" + extension;
+};
 
 function FilePreview({
   file,
@@ -132,60 +129,108 @@ function FilePreview({
   skillPath: string;
   fallback: string;
 }) {
-  if (!file) {
-    return <div className="skill-flow-empty">{fallback}</div>;
-  }
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const container = useRef<HTMLDivElement>(null);
+  const previewable = file && (file.kind === "image" || file.extension === "pdf" ||
+    file.kind === "text" || file.kind === "code" || file.kind === "data");
 
+  useEffect(() => {
+    const target = container.current;
+    if (!target || !file || !previewable) return;
+    let active = true;
+    let objectUrl: string | undefined;
+    const load = async () => {
+      try {
+        const bytes = await invoke<ArrayBuffer>("read_skill_preview", {
+          skillPath, relativePath: file.relativePath,
+        });
+        if (!active) return;
+        if (file.kind === "image" || file.extension === "pdf") {
+          objectUrl = URL.createObjectURL(new Blob([bytes], { type: mediaType(file.extension) }));
+          setPreview({ type: "media", url: objectUrl });
+        } else {
+          // Source files (including HTML) are shown literally in the WebView.
+          const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+          setPreview({ type: "text", text });
+        }
+      } catch (error) {
+        if (active) setPreview({
+          type: "error",
+          message: String(error).includes("Too large") ? "Too large to preview" : "Preview unavailable",
+        });
+      }
+    };
+
+    // React Flow measures every node once. Measuring a file card should
+    // never start a read of a distant attachment.
+    const observer = new IntersectionObserver((entries) => {
+      if (!active || !entries.some((entry) => entry.isIntersecting)) return;
+      observer.disconnect();
+      void load();
+    }, { rootMargin: "180px" });
+    observer.observe(target);
+    return () => {
+      active = false;
+      observer.disconnect();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [file, previewable, skillPath]);
+
+  if (!file) return <div className="skill-flow-empty">{fallback}</div>;
   const filePath = joinSkillFilePath(skillPath, file.relativePath);
-  const assetUrl = getSkillFileAssetUrl(skillPath, file.relativePath);
-
-  if (file.kind === "image") {
-    return (
-      <div
-        className="skill-flow-file-preview nowheel nodrag nopan"
-        onWheelCapture={(event) => event.stopPropagation()}
-      >
-        <img
-          className="skill-flow-file-preview-image"
-          loading="lazy"
-          decoding="async"
-          src={assetUrl}
-          alt={file.label}
-        />
-      </div>
-    );
-  }
-
-  if (isFramePreviewFile(file)) {
-    return (
-      <iframe
-        className="skill-flow-file-preview-frame nowheel nodrag nopan"
-        title={file.relativePath}
-        sandbox=""
-        loading="lazy"
-        src={assetUrl}
-      />
-    );
-  }
 
   return (
-    <div className="skill-flow-file-card">
-      <div className="skill-flow-file-card-kind">{file.extension || file.kind}</div>
-      <div className="skill-flow-file-card-path">{file.relativePath}</div>
-      <button
-        className="skill-flow-file-card-button nodrag nopan"
-        type="button"
-        onClick={async () => {
-          try {
-            await revealItemInDir(filePath);
-          } catch (error) {
-            console.error("Failed to reveal file:", error);
-          }
-        }}
-      >
-        <FolderOpenIcon size={14} />
-        Reveal
-      </button>
+    <div ref={container} className="skill-flow-attachment">
+      {previewable && !preview && <div className="skill-flow-empty">Loading preview...</div>}
+      {preview?.type === "text" && (
+        <pre
+          className="skill-flow-node-body nowheel nodrag nopan"
+          onWheelCapture={(event) => event.stopPropagation()}
+        >
+          {preview.text}
+        </pre>
+      )}
+      {preview?.type === "media" && file.kind === "image" && (
+        <div
+          className="skill-flow-file-preview nowheel nodrag nopan"
+          onWheelCapture={(event) => event.stopPropagation()}
+        >
+          <img
+            className="skill-flow-file-preview-image"
+            decoding="async"
+            src={preview.url}
+            alt={file.label}
+            onError={() => setPreview({ type: "error", message: "Image unavailable" })}
+          />
+        </div>
+      )}
+      {preview?.type === "media" && file.extension === "pdf" && (
+        <iframe
+          className="skill-flow-file-preview-frame nowheel nodrag nopan"
+          title={file.relativePath}
+          sandbox=""
+          src={preview.url}
+        />
+      )}
+      {(!previewable || preview?.type === "error" || file.extension === "pdf") && (
+        <div className="skill-flow-file-card">
+          {preview?.type === "error" && <span>{preview.message}</span>}
+          <button
+            className="skill-flow-file-card-button nodrag nopan"
+            type="button"
+            onClick={async () => {
+              try {
+                await revealItemInDir(filePath);
+              } catch {
+                setPreview({ type: "error", message: "Could not reveal file" });
+              }
+            }}
+          >
+            <FolderOpenIcon size={14} />
+            Reveal
+          </button>
+        </div>
+      )}
     </div>
   );
 }
