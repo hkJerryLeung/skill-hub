@@ -267,6 +267,25 @@ for (const engine of [chromium, webkit]) {
       });
     }
 
+    await check("a generated outline keeps its last line without mounting 5,000 cards", {}, async ({ page }) => {
+      await page.evaluate(() => {
+        window.mock.instructions = Array.from({ length: 5000 }, (_, i) =>
+          "# Shot " + i + "\nReview 字幕 " + i).join("\n");
+      });
+      await page.locator(".skill-card").first().click();
+      const dialog = page.getByRole("dialog");
+      await dialog.getByText("Full instructions").waitFor();
+      const body = dialog.locator(".skill-flow-node--content pre");
+      assert.ok(await body.evaluate((node) => {
+        if (node.textContent !== window.mock.instructions) return false;
+        node.scrollTop = node.scrollHeight;
+        return node.scrollTop > 0 && node.scrollHeight - node.scrollTop <= node.clientHeight + 1;
+      }));
+      assert.equal(await dialog.locator(".skill-flow-node--content").count(), 1);
+      await page.keyboard.press("Escape");
+      await dialog.waitFor({ state: "hidden" });
+    });
+
     for (const failed of ["read_skill_content", "list_skill_files"]) {
       await check("one failed detail read keeps the other pane " + failed, desktop, async ({ page }) => {
         await page.evaluate((cmd) => { window.mock.failed = cmd; }, failed);

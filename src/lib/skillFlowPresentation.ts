@@ -82,11 +82,7 @@ export const SKILL_FLOW_MAIN_TARGET_HANDLE = "main-target";
 export const SKILL_FLOW_BRANCH_SOURCE_HANDLE = "branch-source";
 export const SKILL_FLOW_BRANCH_TARGET_HANDLE = "branch-target";
 
-const trimOuterBlankLines = (value: string) =>
-  value
-    .replace(/^\s*\n/, "")
-    .replace(/\n\s*$/, "")
-    .trim();
+const MAX_FLOW_SECTIONS = 512;
 
 const slugify = (value: string) => {
   const slug = value
@@ -118,7 +114,7 @@ export const stripSkillFrontmatter = (raw: string) => {
   const lines = normalized.split("\n");
 
   if (lines[0]?.trim() !== "---") {
-    return trimOuterBlankLines(normalized);
+    return normalized.trim();
   }
 
   const closingIndex = lines.findIndex(
@@ -126,10 +122,10 @@ export const stripSkillFrontmatter = (raw: string) => {
   );
 
   if (closingIndex === -1) {
-    return trimOuterBlankLines(normalized);
+    return normalized.trim();
   }
 
-  return trimOuterBlankLines(lines.slice(closingIndex + 1).join("\n"));
+  return lines.slice(closingIndex + 1).join("\n").trim();
 };
 
 const classifySection = (title: string, body: string): SkillFlowSection["kind"] => {
@@ -175,6 +171,11 @@ const normalizeSpecialBlockTitle = (value: string) =>
 
 export const extractSkillFlowSections = (raw: string): SkillFlowSection[] => {
   const body = stripSkillFrontmatter(raw);
+  // Large generated outlines are easier to navigate as one scrollable text
+  // card than thousands of individually measured and positioned nodes.
+  const wholeDocument = (): SkillFlowSection[] => [
+    { id: "section-full-instructions", title: "Full instructions", kind: "content", body },
+  ];
   const lines = body.split("\n");
   const allocateId = createIdAllocator();
   const sections: SkillFlowSection[] = [];
@@ -185,7 +186,7 @@ export const extractSkillFlowSections = (raw: string): SkillFlowSection[] => {
   const pushCurrent = () => {
     if (!currentTitle) return;
 
-    const sectionBody = trimOuterBlankLines(currentBody.join("\n"));
+    const sectionBody = currentBody.join("\n").trim();
     if (!sectionBody) {
       currentTitle = null;
       currentBody = [];
@@ -203,6 +204,7 @@ export const extractSkillFlowSections = (raw: string): SkillFlowSection[] => {
   };
 
   for (let index = 0; index < lines.length; index += 1) {
+    if (sections.length > MAX_FLOW_SECTIONS) return wholeDocument();
     const line = lines[index] ?? "";
     const trimmed = line.trim();
     const fenceStart = trimmed.startsWith("```");
@@ -221,7 +223,7 @@ export const extractSkillFlowSections = (raw: string): SkillFlowSection[] => {
           index += 1;
         }
 
-        const sectionBody = trimOuterBlankLines(specialLines.join("\n"));
+        const sectionBody = specialLines.join("\n").trim();
         if (sectionBody) {
           const title = normalizeSpecialBlockTitle(tag);
           sections.push({
@@ -257,7 +259,7 @@ export const extractSkillFlowSections = (raw: string): SkillFlowSection[] => {
   }
 
   pushCurrent();
-  return sections;
+  return sections.length > MAX_FLOW_SECTIONS ? wholeDocument() : sections;
 };
 
 const createSequenceEdges = (nodes: SkillFlowNode[]): SkillFlowEdge[] =>
@@ -336,18 +338,58 @@ const normalizeSkillFiles = (skillFiles: string[]): SkillFlowFile[] =>
     ];
   });
 
-const getFileSourceNodeId = (
-  file: SkillFlowFile,
-  sections: Pick<SkillFlowSection, "id" | "body">[],
-) => {
-  const relativePath = file.relativePath.toLowerCase();
-  const label = file.label.toLowerCase();
-  const matchingSection = sections.find(({ body }) =>
-    body.includes(label) || body.includes(relativePath),
-  );
-
-  return matchingSection?.id ?? sections[0]?.id ?? "skill-overview";
+type LabelPrefix = {
+  next?: Map<string, LabelPrefix>;
+  names?: Set<string>;
 };
+
+// The first section containing a filename also covers full-path mentions.
+// For large catalogs, walk each section once using shared filename prefixes.
+// Limit the prefix length so long filenames cannot grow the index unchecked.
+function findFileSources(files: SkillFlowFile[], sections: SkillFlowSection[]) {
+  const sources = new Map<string, string>();
+  if (files.length === 0 || sections.length <= 1) return sources;
+  const names = new Set(files.map((file) => file.label.toLowerCase()));
+  const bodies = sections.map(({ id, body }) => ({ id, body: body.toLowerCase() }));
+  if (names.size < 64) {
+    for (const name of names) {
+      const match = bodies.find(({ body }) => body.includes(name));
+      if (match) sources.set(name, match.id);
+    }
+    return sources;
+  }
+
+  const root: LabelPrefix = {};
+  for (const name of names) {
+    let node = root;
+    for (let i = 0; i < Math.min(name.length, 12); i++) {
+      const next = node.next ??= new Map<string, LabelPrefix>();
+      const child: LabelPrefix = next.get(name[i]) ?? {};
+      next.set(name[i], child);
+      node = child;
+    }
+    (node.names ??= new Set()).add(name);
+  }
+
+  for (const { body, id } of bodies) {
+    for (let i = 0; i < body.length; i++) {
+      let node = root.next?.get(body[i]);
+      for (let j = i + 1; node; j++) {
+        if (node.names?.size) {
+          for (const name of node.names) {
+            if (body.startsWith(name, i)) {
+              sources.set(name, id);
+              node.names.delete(name);
+            }
+          }
+          if (sources.size === names.size) return sources;
+        }
+        node = node.next?.get(body[j]);
+      }
+    }
+  }
+  return sources;
+}
 
 export const buildSkillFlowGraph = ({
   skill,
@@ -381,12 +423,13 @@ export const buildSkillFlowGraph = ({
     },
   }));
   const allocateFileId = createIdAllocator();
-  const searchSections = sections.map(({ id, body }) => ({ id, body: body.toLowerCase() }));
+  const files = normalizeSkillFiles(skillFiles);
+  const sources = findFileSources(files, sections);
   const fileEdges: SkillFlowEdge[] = [];
   const mainNodeById = new Map(mainNodes.map((node) => [node.id, node]));
   const branchCountsBySource = new Map<string, number>();
-  const fileNodes = normalizeSkillFiles(skillFiles).map((file) => {
-    const sourceId = getFileSourceNodeId(file, searchSections);
+  const fileNodes = files.map((file) => {
+    const sourceId = sources.get(file.label.toLowerCase()) ?? mainNodes[0].id;
     const id = allocateFileId(`file-${slugify(file.relativePath)}`);
     fileEdges.push({
       id: `${sourceId}-${id}`,

@@ -74,7 +74,7 @@ function mockDesktop({ theme, broken, file, batch, managed }) {
         }
         case "get_browser_session_state": return { filter: "all", search: "", status_filter: "all" };
         case "get_app_info": return { product_name: "Skill Gate", version: "1.0.0", settings_path: "/settings.json", session_path: "/session.json" };
-        case "read_skill_content": return "# Demo\n\nOffline fixture.";
+        case "read_skill_content": return mock.instructions ?? "# Demo\n\nOffline fixture.";
         case "list_skill_files": return ["SKILL.md", file];
         case "read_skill_preview":
           if (args.relativePath === "large.md") throw new Error("Too large to preview");

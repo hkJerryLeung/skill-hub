@@ -43,6 +43,19 @@ describe("stripSkillFrontmatter", () => {
 });
 
 describe("extractSkillFlowSections", () => {
+  it("keeps all instructions in one readable card for exceptionally long outlines", () => {
+    const raw = Array.from({ length: 5000 }, (_, i) => "# Clip " + i + "\nCut notes " + i).join("\n");
+    const sections = extractSkillFlowSections(raw);
+    expect(sections).toHaveLength(1);
+    expect(sections[0].body).toBe(raw);
+  });
+
+  it("preserves interior whitespace between lines of a long section", () => {
+    const padding = "\n".repeat(4000);
+    const raw = "   \n# Notes\nFirst" + padding + "Last\n\n";
+    expect(extractSkillFlowSections(raw)[0].body).toBe("First" + padding + "Last");
+  });
+
   it("turns markdown headings and special workflow blocks into ordered sections", () => {
     const raw = [
       "---",
@@ -92,6 +105,27 @@ describe("extractSkillFlowSections", () => {
 });
 
 describe("buildSkillFlowGraph", () => {
+  it("keeps overlapping references and duplicate filenames on the first matching section", () => {
+    const files = Array.from({ length: 300 }, (_, i) => "refs/long-common-prefix-section-" + i + ".md");
+    files.push("氣", "相片/字幕.png", "圖庫/字幕.png", "圖庫/字幕.png.txt", "photo.webp", "to.webp", "🖥️.md");
+    const raw = [
+      "# Introduction", "Opening notes. ".repeat(512),
+      "# First", "LONG-COMMON-PREFIX-SECTION-99.MD is next. 字幕.PNG.txt 🖥️.md",
+      "# Second", "PHOTO.webp and refs/long-common-prefix-section-99.md. 空氣",
+      "# Third", "字幕.png. " + "文字".repeat(150),
+    ].join("\n");
+    const sections = extractSkillFlowSections(raw);
+    const graph = buildSkillFlowGraph({ skill: baseSkill, skillContent: raw, skillFiles: files });
+    const connections = new Map(graph.edges.map((edge) => [edge.target, edge.source]));
+    const attachments = graph.nodes.filter((node) => node.file);
+    expect(attachments).toHaveLength(files.length);
+    for (const node of attachments) {
+      const label = node.file!.label.toLowerCase();
+      const first = sections.find(({ body }) => body.toLowerCase().includes(label));
+      expect(connections.get(node.id)).toBe((first ?? sections[0]).id);
+    }
+  });
+
   it("keeps stable IDs for repeated headings and links files to the first matching section", () => {
     const graph = buildSkillFlowGraph({
       skill: baseSkill,
