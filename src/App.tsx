@@ -28,7 +28,7 @@ import { MarketView } from "./components/MarketView/MarketView";
 import { SettingsView } from "./components/SettingsView/SettingsView";
 import {
   type DragSidebarTarget,
-  resolveDropTargetFromPoint,
+  resolveDropTargetKey,
   resolveDragEndFallbackTarget,
   resolveDragLeaveSnapshot,
   resolveMigrationBatch,
@@ -233,35 +233,9 @@ function App() {
     clientX: number,
     clientY: number,
   ): DragSidebarTarget | null => {
-    const sidebarRows = Array.from(
-      document.querySelectorAll<HTMLElement>("[data-agent-key]"),
-    ).map((row) => {
-      const rect = row.getBoundingClientRect();
-      return {
-        targetKey: row.dataset.agentKey,
-        left: rect.left,
-        right: rect.right,
-        top: rect.top,
-        bottom: rect.bottom,
-      };
-    });
-    const categoryRows = Array.from(
-      document.querySelectorAll<HTMLElement>("[data-drop-target]"),
-    ).map((row) => {
-      const rect = row.getBoundingClientRect();
-      return {
-        targetKey: row.dataset.dropTarget,
-        left: rect.left,
-        right: rect.right,
-        top: rect.top,
-        bottom: rect.bottom,
-      };
-    });
-
-    return resolveDropTargetFromPoint([...sidebarRows, ...categoryRows], {
-      clientX,
-      clientY,
-    });
+    const target = document.elementFromPoint(clientX, clientY)
+      ?.closest<HTMLElement>("[data-agent-key], [data-drop-target]");
+    return resolveDropTargetKey(target?.dataset.dropTarget ?? target?.dataset.agentKey);
   };
 
   const openContextMenu = (
@@ -373,6 +347,7 @@ function App() {
     closeContextMenu();
     setSettingsOpen(false);
     setDiscoverView(null);
+    if (filter !== nextFilter) setSelectedIds(new Set());
     setFilter(nextFilter);
     setStatusFilter((current) => {
       if (
@@ -716,8 +691,9 @@ function App() {
   };
 
   const handleDragStart = (e: React.MouseEvent, skill: SkillInfo) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || migrationInFlightRef.current) return;
 
+    suppressClickRef.current = false;
     e.preventDefault();
     dropHandledRef.current = false;
     currentDropTargetRef.current = null;
@@ -736,7 +712,7 @@ function App() {
   };
 
   const handleDragOver = (e: React.DragEvent, targetKey: string) => {
-    if (targetKey === "all") return;
+    if (!dragActiveRef.current || targetKey === "all") return;
     e.preventDefault();
     e.dataTransfer.dropEffect = "move";
     currentDropTargetRef.current = targetKey as DragSidebarTarget;
@@ -776,6 +752,10 @@ function App() {
     options?: { allowSelectedFallback?: boolean },
   ) => {
     if (targetKey === "all" || migrationInFlightRef.current) return;
+    if (draggedBatchRef.current.some((skill) => !cardRefs.current.has(getSkillId(skill)))) {
+      draggedBatchRef.current = [];
+      return;
+    }
 
     if (targetKey === "Bin") {
       const batch = getDraggedSkillBatch(!!options?.allowSelectedFallback);
@@ -984,7 +964,10 @@ function App() {
     setDragDebug(`end:${fallbackTarget ?? "none"}`);
     // Clear dragActiveRef after a timeout so the sidebar click event
     // (which fires right after mouseup) still sees it as true and is suppressed.
-    setTimeout(() => { dragActiveRef.current = false; }, 0);
+    window.setTimeout(() => {
+      dragActiveRef.current = false;
+      suppressClickRef.current = false;
+    }, 0);
     setIsDragging(false);
     setDragPreview(null);
     setDragOverTarget(null);
@@ -1001,6 +984,8 @@ function App() {
 
   const handleDrop = async (e: React.DragEvent, targetKey: string) => {
     e.preventDefault();
+    // Finder and browser drops must never act on an unrelated selection.
+    if (!dragActiveRef.current || draggedBatchRef.current.length === 0) return;
     dropHandledRef.current = true;
     setDragDebug(`drop:${targetKey}`);
     setDragOverTarget(null);
@@ -1070,7 +1055,7 @@ function App() {
         currentDropTargetRef.current = resolveCurrentDropTargetAtPoint(
           event.clientX,
           event.clientY,
-        ) ?? currentDropTargetRef.current;
+        );
         suppressClickRef.current = true;
         handleDragEnd();
         return;
@@ -1084,10 +1069,32 @@ function App() {
       setDragOverTarget(null);
     };
 
+    const cancelDrag = () => {
+      setSelectionBox(null);
+      if (!pointerDragRef.current) return;
+      pointerDragRef.current = null;
+      draggedBatchRef.current = [];
+      currentDropTargetRef.current = null;
+      dropHandledRef.current = false;
+      dragActiveRef.current = false;
+      suppressClickRef.current = true;
+      setDragDebug("idle");
+      setIsDragging(false);
+      setDragPreview(null);
+      setDragOverTarget(null);
+    };
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") cancelDrag();
+    };
+
+    window.addEventListener("blur", cancelDrag);
+    window.addEventListener("keydown", handleEscape);
     window.addEventListener("mousemove", handlePointerMove);
     window.addEventListener("mouseup", handlePointerUp);
 
     return () => {
+      window.removeEventListener("blur", cancelDrag);
+      window.removeEventListener("keydown", handleEscape);
       window.removeEventListener("mousemove", handlePointerMove);
       window.removeEventListener("mouseup", handlePointerUp);
     };
@@ -1664,6 +1671,17 @@ function App() {
       return next.size === current.size ? current : next;
     });
   }, [sharedCategoryGroups]);
+
+  // Search, status changes and collapsed sections can hide prior selections.
+  // A later drag or context menu must act only on rows still in the library view.
+  useEffect(() => {
+    if (loading || !localBrowserOpen) return;
+    setSelectedIds((ids) => {
+      if (ids.size === 0) return ids;
+      const visible = new Set(Array.from(ids).filter((id) => cardRefs.current.has(id)));
+      return visible.size === ids.size ? ids : visible;
+    });
+  }, [filtered, collapsedSharedCategories, loading, localBrowserOpen]);
 
   const sidebarCounts = useMemo(() => buildSidebarCounts(skills), [skills]);
   const countByAgent = (agent: string) => sidebarCounts.get(agent) ?? 0;
