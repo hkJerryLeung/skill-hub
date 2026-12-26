@@ -1,7 +1,7 @@
 use crate::categorizer;
 use crate::settings;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -377,12 +377,9 @@ fn fallback_description(content: &str) -> Option<String> {
     None
 }
 
-fn resolve_canonical_path(path: &Path) -> String {
-    fs::canonicalize(path)
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .to_string()
-}
+// One inventory owns one cache. Aliases share file reads, never display paths
+// or folder-derived fallback names. The next refresh reads fresh metadata.
+type MetadataCache = HashMap<PathBuf, (SkillFrontmatter, Option<CategoryAssignment>)>;
 
 fn read_skill_metadata(skill_dir: &Path) -> SkillFrontmatter {
     let skill_md = skill_dir.join("SKILL.md");
@@ -480,22 +477,25 @@ fn directories_match(left: &Path, right: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
-fn shared_source_link_candidates(skill_name: &str, shared_root: &Path) -> Vec<PathBuf> {
-    let mut targets = BTreeMap::new();
-
-    for skill in scan_all_skills_raw().into_iter().filter(|skill| {
-        skill.agent != "Shared Library"
-            && skill.agent != BIN_AGENT_NAME
-            && skill.name == skill_name
-            && skill.is_symlink
-    }) {
-        let canonical = PathBuf::from(&skill.canonical_path);
-        if canonical.is_dir() && !is_path_in_shared_library(&canonical, shared_root) {
-            targets.entry(skill.canonical_path).or_insert(canonical);
+fn external_sources_by_name<'a>(
+    skills: &'a [SkillInfo],
+    shared_root: &Path,
+) -> HashMap<&'a str, HashSet<PathBuf>> {
+    let mut sources: HashMap<&str, HashSet<PathBuf>> = HashMap::new();
+    let shared = fs::canonicalize(shared_root).unwrap_or_else(|_| shared_root.to_path_buf());
+    for skill in skills
+        .iter()
+        .filter(|s| s.is_symlink && s.agent != "Shared Library" && s.agent != BIN_AGENT_NAME)
+    {
+        let canonical = Path::new(&skill.canonical_path);
+        if !canonical.starts_with(&shared) && canonical.is_dir() {
+            sources
+                .entry(&skill.name)
+                .or_default()
+                .insert(canonical.to_path_buf());
         }
     }
-
-    targets.into_values().collect()
+    sources
 }
 
 fn relink_shared_skill_to_external_source(
@@ -513,42 +513,32 @@ fn relink_shared_skill_to_external_source(
     Ok(())
 }
 
-fn repair_shared_library_sources_from_agent_symlinks() -> Result<usize, String> {
-    let shared_root = get_shared_library_root()?;
+fn repair_shared_library_sources_from_agent_symlinks(
+    skills: &[SkillInfo],
+    shared_root: &Path,
+) -> Result<usize, String> {
+    let sources = external_sources_by_name(skills, shared_root);
     let mut repaired = 0;
-
-    for shared_skill in scan_all_skills_raw()
-        .into_iter()
-        .filter(|skill| skill.agent == "Shared Library" && !skill.is_symlink)
+    for shared_skill in skills
+        .iter()
+        .filter(|s| s.agent == "Shared Library" && !s.is_symlink)
     {
-        let shared_skill_path = PathBuf::from(&shared_skill.path);
-        let candidates = shared_source_link_candidates(&shared_skill.name, &shared_root);
+        let Some(candidates) = sources.get(shared_skill.name.as_str()) else {
+            continue;
+        };
         if candidates.len() != 1 {
             continue;
         }
-
-        let external_source = &candidates[0];
-        if !directories_match(&shared_skill_path, external_source)? {
+        let external_source = candidates.iter().next().expect("one source");
+        let shared_skill_path = Path::new(&shared_skill.path);
+        if shared_skill_path.is_symlink() || !directories_match(shared_skill_path, external_source)?
+        {
             continue;
         }
-
-        relink_shared_skill_to_external_source(&shared_skill_path, external_source)?;
+        relink_shared_skill_to_external_source(shared_skill_path, external_source)?;
         repaired += 1;
     }
-
     Ok(repaired)
-}
-
-fn collect_shared_library_canonical_targets(shared_root: &Path) -> HashSet<PathBuf> {
-    scan_all_skills_raw()
-        .into_iter()
-        .filter(|skill| {
-            skill.agent == "Shared Library"
-                && (skill.is_symlink
-                    || is_path_in_shared_library(Path::new(&skill.path), shared_root))
-        })
-        .map(|skill| PathBuf::from(skill.canonical_path))
-        .collect()
 }
 
 fn migrate_legacy_symlink_to_local_copy(
@@ -601,119 +591,31 @@ fn migrate_legacy_symlink_to_local_copy(
     Ok(true)
 }
 
-fn normalize_flat_legacy_symlinks(
-    config: &AgentConfig,
+fn normalize_legacy_agent_symlinks(
+    skills: &[SkillInfo],
     shared_root: &Path,
-    shared_targets: &HashSet<PathBuf>,
 ) -> Result<usize, String> {
+    let shared_targets = skills
+        .iter()
+        .filter(|s| s.agent == "Shared Library")
+        .map(|s| PathBuf::from(&s.canonical_path))
+        .collect::<HashSet<_>>();
     let mut migrated = 0;
-
-    if !config.skills_path.exists() {
-        return Ok(migrated);
-    }
-
-    let entries = match fs::read_dir(&config.skills_path) {
-        Ok(entries) => entries,
-        Err(_) => return Ok(migrated),
-    };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
+    for skill in skills
+        .iter()
+        .filter(|s| s.is_symlink && s.agent != "Shared Library" && s.agent != BIN_AGENT_NAME)
+    {
+        if shared_targets.contains(Path::new(&skill.canonical_path)) {
             continue;
         }
-
-        if entry
-            .file_type()
-            .map(|file_type| file_type.is_symlink())
-            .unwrap_or(false)
-            && migrate_legacy_symlink_to_local_copy(&path, shared_root, shared_targets)?
-        {
+        if migrate_legacy_symlink_to_local_copy(
+            Path::new(&skill.path),
+            shared_root,
+            &shared_targets,
+        )? {
             migrated += 1;
         }
     }
-
-    Ok(migrated)
-}
-
-fn normalize_recursive_legacy_symlinks(
-    config: &AgentConfig,
-    shared_root: &Path,
-    shared_targets: &HashSet<PathBuf>,
-) -> Result<usize, String> {
-    let mut migrated = 0;
-
-    if !config.skills_path.exists() {
-        return Ok(migrated);
-    }
-
-    let entries = match fs::read_dir(&config.skills_path) {
-        Ok(entries) => entries,
-        Err(_) => return Ok(migrated),
-    };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-
-        let is_symlink = entry
-            .file_type()
-            .map(|file_type| file_type.is_symlink())
-            .unwrap_or(false);
-
-        if path.join("SKILL.md").exists() {
-            if is_symlink
-                && migrate_legacy_symlink_to_local_copy(&path, shared_root, shared_targets)?
-            {
-                migrated += 1;
-            }
-            continue;
-        }
-
-        let sub_entries = match fs::read_dir(&path) {
-            Ok(entries) => entries,
-            Err(_) => continue,
-        };
-
-        for sub_entry in sub_entries.flatten() {
-            let sub_path = sub_entry.path();
-            if !sub_path.is_dir() || !sub_path.join("SKILL.md").exists() {
-                continue;
-            }
-
-            if sub_entry
-                .file_type()
-                .map(|file_type| file_type.is_symlink())
-                .unwrap_or(false)
-                && migrate_legacy_symlink_to_local_copy(&sub_path, shared_root, shared_targets)?
-            {
-                migrated += 1;
-            }
-        }
-    }
-
-    Ok(migrated)
-}
-
-pub fn normalize_legacy_agent_symlinks() -> Result<usize, String> {
-    let shared_root = get_shared_library_root()?;
-    repair_shared_library_sources_from_agent_symlinks()?;
-    let shared_targets = collect_shared_library_canonical_targets(&shared_root);
-    let mut migrated = 0;
-
-    for config in get_agent_configs()
-        .into_iter()
-        .filter(|config| config.name != "Shared Library")
-    {
-        migrated += if config.recursive {
-            normalize_recursive_legacy_symlinks(&config, &shared_root, &shared_targets)?
-        } else {
-            normalize_flat_legacy_symlinks(&config, &shared_root, &shared_targets)?
-        };
-    }
-
     Ok(migrated)
 }
 
@@ -728,25 +630,30 @@ fn sort_skills(skills: &mut [SkillInfo]) {
 }
 
 fn build_skill_info(
+    cache: &mut MetadataCache,
     skill_path: &Path,
     name: String,
     agent: &str,
     is_symlink: bool,
     category: Option<String>,
 ) -> SkillInfo {
-    let metadata = read_skill_metadata(skill_path);
-    let skill_gate_metadata = read_skill_gate_metadata(skill_path);
-    let category_assignment = skill_gate_metadata.category_assignment;
-    let version = metadata.version;
-    let source = metadata.source;
+    let canonical = fs::canonicalize(skill_path).unwrap_or_else(|_| skill_path.to_path_buf());
+    let canonical_path = canonical.to_string_lossy().into_owned();
+    let (metadata, category_assignment) = cache.entry(canonical).or_insert_with(|| {
+        (
+            read_skill_metadata(skill_path),
+            read_skill_gate_metadata(skill_path).category_assignment,
+        )
+    });
 
     SkillInfo {
-        name: metadata.name.unwrap_or(name),
+        name: metadata.name.clone().unwrap_or(name),
         description: metadata
             .description
+            .clone()
             .unwrap_or_else(|| String::from("No description")),
         path: skill_path.to_string_lossy().to_string(),
-        canonical_path: resolve_canonical_path(skill_path),
+        canonical_path,
         agent: agent.to_string(),
         is_symlink,
         category,
@@ -759,13 +666,13 @@ fn build_skill_info(
         category_classified_at: category_assignment
             .as_ref()
             .and_then(|assignment| assignment.classified_at.clone()),
-        version,
-        source,
+        version: metadata.version.clone(),
+        source: metadata.source.clone(),
     }
 }
 
 /// Scan a single agent's skills directory (flat)
-fn scan_flat(config: &AgentConfig) -> Vec<SkillInfo> {
+fn scan_flat(config: &AgentConfig, cache: &mut MetadataCache) -> Vec<SkillInfo> {
     let mut skills = Vec::new();
     if !config.skills_path.exists() {
         return skills;
@@ -785,15 +692,21 @@ fn scan_flat(config: &AgentConfig) -> Vec<SkillInfo> {
             .to_string_lossy()
             .to_string();
         let is_symlink = entry.file_type().map(|ft| ft.is_symlink()).unwrap_or(false);
-        skills.push(build_skill_info(&path, name, config.name, is_symlink, None));
+        skills.push(build_skill_info(
+            cache,
+            &path,
+            name,
+            config.name,
+            is_symlink,
+            None,
+        ));
     }
-    sort_skills(&mut skills);
     skills
 }
 
 /// Scan recursively — supports category folders (one level deep)
 /// e.g. SharedSkills/security/007/SKILL.md → category="security"
-fn scan_recursive(config: &AgentConfig) -> Vec<SkillInfo> {
+fn scan_recursive(config: &AgentConfig, cache: &mut MetadataCache) -> Vec<SkillInfo> {
     let mut skills = Vec::new();
     if !config.skills_path.exists() {
         return skills;
@@ -818,6 +731,7 @@ fn scan_recursive(config: &AgentConfig) -> Vec<SkillInfo> {
         if path.join("SKILL.md").exists() {
             // Direct skill at root level (no category)
             skills.push(build_skill_info(
+                cache,
                 &path,
                 dir_name,
                 config.name,
@@ -846,6 +760,7 @@ fn scan_recursive(config: &AgentConfig) -> Vec<SkillInfo> {
                         .map(|ft| ft.is_symlink())
                         .unwrap_or(false);
                     skills.push(build_skill_info(
+                        cache,
                         &sub_path,
                         sub_name,
                         config.name,
@@ -856,18 +771,21 @@ fn scan_recursive(config: &AgentConfig) -> Vec<SkillInfo> {
             }
         }
     }
-    sort_skills(&mut skills);
     skills
 }
 
 fn scan_all_skills_raw() -> Vec<SkillInfo> {
-    let configs = get_agent_configs();
+    scan_configured_skills(&get_agent_configs())
+}
+
+fn scan_configured_skills(configs: &[AgentConfig]) -> Vec<SkillInfo> {
+    let mut cache = MetadataCache::new();
     let mut all_skills = Vec::new();
-    for config in &configs {
+    for config in configs {
         if config.recursive {
-            all_skills.extend(scan_recursive(config));
+            all_skills.extend(scan_recursive(config, &mut cache));
         } else {
-            all_skills.extend(scan_flat(config));
+            all_skills.extend(scan_flat(config, &mut cache));
         }
     }
     if let Ok(bin_root) = get_bin_root() {
@@ -876,55 +794,73 @@ fn scan_all_skills_raw() -> Vec<SkillInfo> {
             skills_path: bin_root,
             recursive: false,
         };
-        all_skills.extend(scan_flat(&bin_config));
+        all_skills.extend(scan_flat(&bin_config, &mut cache));
     }
     sort_skills(&mut all_skills);
     all_skills
 }
 
-fn repair_shared_library_links() -> Result<usize, String> {
-    let shared_skills = scan_all_skills_raw()
-        .into_iter()
-        .filter(|skill| skill.agent == "Shared Library")
-        .map(|skill| skill.path)
-        .collect::<Vec<_>>();
+fn repair_shared_library_links(
+    skills: &[SkillInfo],
+    configs: &[AgentConfig],
+) -> Result<usize, String> {
     let mut repaired = 0;
-
-    for shared_skill_path in shared_skills {
-        let shared_skill = Path::new(&shared_skill_path);
-        if !shared_skill.exists() || shared_skill.is_symlink() {
+    for entry in skills
+        .iter()
+        .filter(|s| s.agent == "Shared Library" && !s.is_symlink)
+    {
+        let path = Path::new(&entry.path);
+        if !path.exists() || path.is_symlink() {
             continue;
         }
-
-        let skill_name = shared_skill
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        repaired += sync_shared_skill_to_agents(
-            shared_skill,
-            &skill_name,
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        repaired += sync_to_configured_agents(
+            configs,
+            path,
+            &name,
             None,
-            // Shared Library is the source of truth. A scan should bring agent
-            // installs back into sync, including backing up same-name local copies.
             LocalConflictStrategy::BackupAndReplace,
         )?
         .linked;
     }
-
     Ok(repaired)
 }
 
-/// Scan all known agents and return all discovered skills
+/// Use one consistent inventory for a steady-state refresh. A repair can change
+/// canonical targets or create agent rows, so never return a pre-repair snapshot.
 pub fn scan_all_skills() -> Vec<SkillInfo> {
-    if let Err(error) = repair_shared_library_sources_from_agent_symlinks() {
-        eprintln!("failed to repair shared library sources: {}", error);
+    let configs = get_agent_configs();
+    let mut skills = scan_configured_skills(&configs);
+    let Some(shared) = configs
+        .iter()
+        .find(|config| config.name == "Shared Library")
+    else {
+        return skills;
+    };
+    let root = &shared.skills_path;
+    match repair_shared_library_sources_from_agent_symlinks(&skills, root) {
+        Ok(0) => {}
+        Ok(_) => skills = scan_configured_skills(&configs),
+        Err(error) => {
+            eprintln!("failed to repair shared library sources: {}", error);
+            return scan_configured_skills(&configs);
+        }
     }
-    if let Err(error) = repair_shared_library_links() {
-        eprintln!("failed to repair shared library links: {}", error);
+    let migrated = match normalize_legacy_agent_symlinks(&skills, root) {
+        Ok(count) => count > 0,
+        Err(error) => {
+            eprintln!("failed to normalize legacy symlinked skills: {}", error);
+            return scan_configured_skills(&configs);
+        }
+    };
+    match repair_shared_library_links(&skills, &configs) {
+        Ok(0) if !migrated => skills,
+        Ok(_) => scan_configured_skills(&configs),
+        Err(error) => {
+            eprintln!("failed to repair shared library links: {}", error);
+            scan_configured_skills(&configs)
+        }
     }
-
-    scan_all_skills_raw()
 }
 
 /// Read the full content of a skill's SKILL.md
@@ -1121,12 +1057,28 @@ fn sync_shared_skill_to_agents(
     only_target: Option<&str>,
     local_conflict_strategy: LocalConflictStrategy,
 ) -> Result<SharedSyncSummary, String> {
+    sync_to_configured_agents(
+        &get_agent_configs(),
+        shared_skill_path,
+        skill_name,
+        only_target,
+        local_conflict_strategy,
+    )
+}
+
+fn sync_to_configured_agents(
+    configs: &[AgentConfig],
+    shared_skill_path: &Path,
+    skill_name: &str,
+    only_target: Option<&str>,
+    local_conflict_strategy: LocalConflictStrategy,
+) -> Result<SharedSyncSummary, String> {
     let shared_canonical =
         fs::canonicalize(shared_skill_path).unwrap_or_else(|_| shared_skill_path.to_path_buf());
     let mut summary = SharedSyncSummary::default();
 
-    for target in get_agent_configs()
-        .into_iter()
+    for target in configs
+        .iter()
         .filter(|config| config.name != "Shared Library")
         .filter(|config| only_target.is_none_or(|name| config.name == name))
     {
@@ -1145,7 +1097,7 @@ fn sync_shared_skill_to_agents(
             fs::remove_file(&dest).map_err(|e| {
                 format!("Failed to remove stale symlink '{}': {}", dest.display(), e)
             })?;
-            create_shared_skill_link(shared_skill_path, &target, skill_name)?;
+            create_shared_skill_link(shared_skill_path, target, skill_name)?;
             summary.linked += 1;
             continue;
         }
@@ -1158,7 +1110,7 @@ fn sync_shared_skill_to_agents(
                 }
                 LocalConflictStrategy::BackupAndReplace => {
                     backup_local_conflict(&dest)?;
-                    create_shared_skill_link(shared_skill_path, &target, skill_name)?;
+                    create_shared_skill_link(shared_skill_path, target, skill_name)?;
                     summary.linked += 1;
                     summary.backed_up_conflicts += 1;
                     continue;
@@ -1166,7 +1118,7 @@ fn sync_shared_skill_to_agents(
             }
         }
 
-        create_shared_skill_link(shared_skill_path, &target, skill_name)?;
+        create_shared_skill_link(shared_skill_path, target, skill_name)?;
         summary.linked += 1;
     }
 
@@ -1764,7 +1716,8 @@ pub fn auto_categorize_shared_skills(skill_paths: Vec<String>) -> Result<String,
 }
 
 pub fn reconcile_shared_library_targets() -> Result<String, String> {
-    let shared_skills = scan_all_skills_raw()
+    let configs = get_agent_configs();
+    let shared_skills = scan_configured_skills(&configs)
         .into_iter()
         .filter(|skill| skill.agent == "Shared Library")
         .map(|skill| {
@@ -1780,7 +1733,8 @@ pub fn reconcile_shared_library_targets() -> Result<String, String> {
     let mut summary = SharedSyncSummary::default();
 
     for (shared_skill_path, skill_name) in shared_skills {
-        let next = sync_shared_skill_to_agents(
+        let next = sync_to_configured_agents(
+            &configs,
             &shared_skill_path,
             &skill_name,
             None,
@@ -2021,7 +1975,11 @@ fn restore_bin_skill_to_shared_category_with_assignment(
                 model,
             )?;
             fs::remove_file(source).map_err(|error| {
-                format!("Failed to remove Bin symlink '{}': {}", source.display(), error)
+                format!(
+                    "Failed to remove Bin symlink '{}': {}",
+                    source.display(),
+                    error
+                )
             })?;
             return Ok(format!("Restored via Bin: {}", result));
         }
@@ -2036,7 +1994,11 @@ fn restore_bin_skill_to_shared_category_with_assignment(
         copy_dir_recursive(&canonical_source, &dest)
             .map_err(|error| format!("Failed to copy Bin symlink target: {}", error))?;
         fs::remove_file(source).map_err(|error| {
-            format!("Failed to remove Bin symlink '{}': {}", source.display(), error)
+            format!(
+                "Failed to remove Bin symlink '{}': {}",
+                source.display(),
+                error
+            )
         })?;
         dest
     } else {
@@ -2064,12 +2026,8 @@ fn restore_bin_skill_to_shared_category_with_assignment(
             }),
         },
     )?;
-    let sync = sync_shared_skill_to_agents(
-        &final_path,
-        &skill_name,
-        None,
-        LocalConflictStrategy::Skip,
-    )?;
+    let sync =
+        sync_shared_skill_to_agents(&final_path, &skill_name, None, LocalConflictStrategy::Skip)?;
 
     Ok(format_shared_sync_message(&skill_name, &sync))
 }
@@ -2592,18 +2550,18 @@ mod tests {
             let bin_skill = bin_dir.join("restore-shared");
             create_skill(&bin_skill);
 
-            install_skill_to_shared_category(
-                bin_skill.to_string_lossy().as_ref(),
-                "data-analysis",
-            )
-            .unwrap();
+            install_skill_to_shared_category(bin_skill.to_string_lossy().as_ref(), "data-analysis")
+                .unwrap();
 
             assert!(
                 !bin_skill.exists(),
                 "restored shared skill should be removed from Bin"
             );
             assert!(
-                shared_dir.join("data-analysis").join("restore-shared").exists(),
+                shared_dir
+                    .join("data-analysis")
+                    .join("restore-shared")
+                    .exists(),
                 "restored skill should move into the target Shared Library category"
             );
         });
@@ -2842,7 +2800,7 @@ mod tests {
             let antigravity_link = antigravity_dir.join("drive-skill");
             symlink_dir(&external_skill, &antigravity_link);
 
-            normalize_legacy_agent_symlinks().unwrap();
+            let _ = scan_all_skills();
 
             assert!(
                 shared_copy.is_symlink(),
@@ -3139,7 +3097,6 @@ mod tests {
             let claude_link = claude_dir.join("legacy-link");
             symlink_dir(&external_skill, &claude_link);
 
-            normalize_legacy_agent_symlinks().unwrap();
             let skills = scan_all_skills();
             let claude_skill = skills
                 .iter()
@@ -3397,6 +3354,115 @@ body"#,
                 codex_skill.canonical_path,
                 canonical_shared_skill.to_string_lossy(),
                 "symlinked skills should track the real directory for deduped updates"
+            );
+        });
+    }
+
+    #[test]
+    fn metadata_is_shared_by_target_but_names_and_categories_belong_to_each_alias() {
+        with_temp_home(|home| {
+            let source = home.join("SharedSkills/document-processing/actual");
+            let link = home.join(".codex/skills/other-name");
+            create_skill(&source);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink_dir(&source, &link);
+            let mut cache = MetadataCache::new();
+            let original = build_skill_info(
+                &mut cache,
+                &source,
+                "actual".into(),
+                "Shared Library",
+                false,
+                Some("document-processing".into()),
+            );
+            let alias =
+                build_skill_info(&mut cache, &link, "other-name".into(), "Codex", true, None);
+            assert_eq!(cache.len(), 1);
+            assert_eq!(original.canonical_path, alias.canonical_path);
+            assert_eq!(original.name, "actual");
+            assert_eq!(alias.name, "other-name");
+            assert_eq!(original.category.as_deref(), Some("document-processing"));
+            assert_eq!(alias.category, None);
+            assert!(alias.is_symlink);
+            assert_ne!(original.path, alias.path);
+        });
+    }
+
+    #[test]
+    fn refresh_returns_repaired_links_and_observes_later_metadata_edits() {
+        with_temp_home(|home| {
+            let source = home.join("SharedSkills/document-processing/readable");
+            create_skill(&source);
+            let first = scan_all_skills();
+            assert_eq!(first.len(), 5);
+            assert_eq!(first.iter().filter(|row| row.is_symlink).count(), 4);
+            fs::write(
+                source.join("SKILL.md"),
+                "---\nname: Document tools\ndescription: Revised\nversion: 2.0\n---\n",
+            )
+            .unwrap();
+            write_category_assignment(
+                &source,
+                CategoryAssignmentMode::Manual,
+                "document-processing",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let second = scan_all_skills();
+            assert_eq!(second.len(), 5);
+            assert!(second.iter().all(|row| row.name == "Document tools"
+                && row.description == "Revised"
+                && row.version.as_deref() == Some("2.0")
+                && row.category_assignment_mode == Some(CategoryAssignmentMode::Manual)));
+            assert_eq!(
+                first.iter().map(|row| &row.path).collect::<Vec<_>>(),
+                second.iter().map(|row| &row.path).collect::<Vec<_>>()
+            );
+        });
+    }
+
+    #[test]
+    fn candidate_index_deduplicates_aliases_and_rejects_ambiguous_external_sources() {
+        with_temp_home(|home| {
+            let shared_root = home.join("SharedSkills");
+            let shared = shared_root.join("choice");
+            let a = home.join("external/a");
+            let b = home.join("external/b");
+            for path in [&shared, &a, &b] {
+                create_skill(path);
+                fs::write(path.join("SKILL.md"), "---\nname: Common title\n---\n").unwrap();
+            }
+            for (agent, source) in [(".claude", &a), (".cursor", &a), (".codex", &b)] {
+                let parent = home.join(agent).join("skills");
+                fs::create_dir_all(&parent).unwrap();
+                symlink_dir(source, &parent.join("choice"));
+            }
+            let bin = get_bin_root().unwrap();
+            fs::create_dir_all(&bin).unwrap();
+            symlink_dir(&shared, &bin.join("choice"));
+            let rows = scan_all_skills_raw();
+            let sources = external_sources_by_name(&rows, &shared_root);
+            assert_eq!(sources["Common title"].len(), 2);
+            assert_eq!(
+                repair_shared_library_sources_from_agent_symlinks(&rows, &shared_root).unwrap(),
+                0
+            );
+            assert!(!shared.is_symlink());
+            fs::remove_file(home.join(".codex/skills/choice")).unwrap();
+            let rows = scan_all_skills_raw();
+            assert_eq!(
+                external_sources_by_name(&rows, &shared_root)["Common title"].len(),
+                1
+            );
+            assert_eq!(
+                repair_shared_library_sources_from_agent_symlinks(&rows, &shared_root).unwrap(),
+                1
+            );
+            assert_eq!(
+                fs::canonicalize(&shared).unwrap(),
+                fs::canonicalize(&a).unwrap()
             );
         });
     }

@@ -20,9 +20,6 @@ fn focus_main_window<R: Runtime>(app: &tauri::AppHandle<R>) {
 
 #[tauri::command]
 fn scan_skills() -> Vec<SkillInfo> {
-    if let Err(error) = scanner::normalize_legacy_agent_symlinks() {
-        eprintln!("failed to normalize legacy symlinked skills: {}", error);
-    }
     scanner::scan_all_skills()
 }
 
