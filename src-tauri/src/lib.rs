@@ -68,13 +68,19 @@ fn fetch_remote_market(
 }
 
 #[tauri::command]
-fn detect_local_skill_models() -> Vec<LocalSkillModel> {
-    local_scout::detect_local_skill_models()
+async fn detect_local_skill_models() -> Result<Vec<LocalSkillModel>, String> {
+    tauri::async_runtime::spawn_blocking(local_scout::detect_local_skill_models)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
-fn chat_with_local_skill_scout(request: SkillScoutRequest) -> Result<SkillScoutResponse, String> {
-    local_scout::chat_with_local_skill_scout(request)
+async fn chat_with_local_skill_scout(
+    request: SkillScoutRequest,
+) -> Result<SkillScoutResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || local_scout::chat_with_local_skill_scout(request))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]

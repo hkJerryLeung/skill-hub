@@ -91,6 +91,28 @@ for (const engine of [chromium, webkit]) {
       assert.equal(await install.count(), 0);
     });
 
+    await check("a response from the previous model cannot supply an install button", desktop, async ({ page, button, settle }) => {
+      await button("AI Install").click();
+      await settle(detect, [model]);
+      await page.getByPlaceholder("Message AI Install").fill("Find a skill");
+      await button("Ask").click();
+      await button("Model settings").click();
+      await page.getByRole("dialog").locator('input[type="text"]').fill("another");
+      await button("Apply").click();
+      await settle(chat, { message: "Stale answer", recommendations: [{
+        title: "Old suggestion", github_url: "https://github.com/example/old",
+        skill_name: null, reason: "Offline", confidence: 0.9,
+      }] });
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.equal(await page.getByText("Stale answer").count(), 0);
+      assert.equal(await button("Install to Shared Library").count(), 0);
+      await button("Ask").click();
+      await settle(chat, { message: "New answer", recommendations: [] });
+      await page.getByText("New answer").waitFor();
+      assert.equal(await page.getByText("Stale answer").count(), 0);
+      assert.equal(await button("Install to Shared Library").count(), 0);
+    });
+
     for (const command of ["scan_skills", "get_agent_targets"]) {
       await check("refresh recovers after a failed " + command, {}, async ({ page, button }) => {
         await page.evaluate((cmd) => { window.mock.failed = cmd; }, command);

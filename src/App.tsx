@@ -555,6 +555,10 @@ function App() {
 
   const markScoutConfigurationEdited = () => {
     scoutConfigurationRevision.current += 1;
+    setLocalScoutResponse(null);
+    setLocalScoutLastPrompt("");
+    setLocalScoutLoading(false);
+    setLocalScoutError(null);
     setScoutDetectionError(null);
     setLocalScoutModelId("");
   };
@@ -1092,6 +1096,7 @@ function App() {
   const handleAskLocalScout = async () => {
     const prompt = localScoutPrompt.trim();
     if (prompt === "" || localScoutLoading) return;
+    const revision = scoutConfigurationRevision.current;
 
     setLocalScoutLastPrompt(prompt);
     setLocalScoutResponse(null);
@@ -1107,11 +1112,11 @@ function App() {
           prompt,
         },
       });
-      setLocalScoutResponse(response);
+      if (revision === scoutConfigurationRevision.current) setLocalScoutResponse(response);
     } catch (error) {
-      setLocalScoutError(String(error));
+      if (revision === scoutConfigurationRevision.current) setLocalScoutError(String(error));
     } finally {
-      setLocalScoutLoading(false);
+      if (revision === scoutConfigurationRevision.current) setLocalScoutLoading(false);
     }
   };
 

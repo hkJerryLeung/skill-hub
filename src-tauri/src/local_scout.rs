@@ -1,7 +1,22 @@
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::io::Read;
 use std::time::Duration;
+
+const MODEL_RESPONSE_LIMIT: u64 = 4 * 1024 * 1024;
+
+fn model_json<T: serde::de::DeserializeOwned>(reader: impl Read) -> Result<T, String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MODEL_RESPONSE_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Cannot read the model response: {error}"))?;
+    if bytes.len() as u64 > MODEL_RESPONSE_LIMIT {
+        return Err("The model response exceeded 4 MiB".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|error| format!("Invalid model response: {error}"))
+}
 
 const SCOUT_SYSTEM_PROMPT: &str = "You are AI Install inside Skill Gate. Help the user find existing GitHub-hosted AI agent skills. Return strict JSON only. The JSON shape is {\"message\":\"short answer\",\"recommendations\":[{\"title\":\"skill title\",\"github_url\":\"https://github.com/owner/repo or tree URL\",\"skill_name\":\"optional folder or skill id\",\"reason\":\"why this fits\",\"confidence\":0.0}]}. Recommend only GitHub URLs. If you are unsure, say so in message and return fewer recommendations.";
 
@@ -88,25 +103,40 @@ struct OllamaChatMessage {
 
 pub fn detect_local_skill_models() -> Vec<LocalSkillModel> {
     let Ok(client) = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(700))
         .build()
     else {
         return Vec::new();
     };
 
-    let mut models = Vec::new();
-    if let Ok(mut detected) = detect_ollama_models(&client, "http://localhost:11434") {
-        models.append(&mut detected);
-    }
-    if let Ok(mut detected) = detect_openai_models(&client, "http://localhost:1234/v1", "LM Studio")
-    {
-        models.append(&mut detected);
-    }
-    if let Ok(mut detected) =
-        detect_openai_models(&client, "http://localhost:8080/v1", "OpenAI-compatible")
-    {
-        models.append(&mut detected);
-    }
+    probe_models(
+        &client,
+        "http://localhost:11434",
+        "http://localhost:1234/v1",
+        "http://localhost:8080/v1",
+    )
+}
+
+fn probe_models(
+    client: &Client,
+    ollama: &str,
+    studio: &str,
+    compatible: &str,
+) -> Vec<LocalSkillModel> {
+    // Fixed fan-out of three independent local probes. One unavailable
+    // runtime must not delay the others or discard their answers.
+    let mut models = std::thread::scope(|scope| {
+        let first = scope.spawn(|| detect_ollama_models(client, ollama).unwrap_or_default());
+        let second =
+            scope.spawn(|| detect_openai_models(client, studio, "LM Studio").unwrap_or_default());
+        let mut results =
+            detect_openai_models(client, compatible, "OpenAI-compatible").unwrap_or_default();
+        results.extend(first.join().unwrap_or_default());
+        results.extend(second.join().unwrap_or_default());
+        results
+    });
 
     models.sort_by(|left, right| {
         left.provider_label
@@ -131,8 +161,15 @@ pub fn chat_with_local_skill_scout(
         return Err(String::from("Local model base URL cannot be empty"));
     }
 
-    let client = Client::builder()
-        .timeout(Duration::from_secs(90))
+    let base =
+        reqwest::Url::parse(request.base_url.trim()).map_err(|_| "Enter a valid model base URL")?;
+    let mut builder = Client::builder().timeout(Duration::from_secs(90));
+    if matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) {
+        builder = builder
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none());
+    }
+    let client = builder
         .build()
         .map_err(|error| format!("Failed to create local model client: {}", error))?;
 
@@ -147,7 +184,7 @@ pub fn chat_with_local_skill_scout(
 
 pub fn parse_skill_scout_response(raw: &str) -> Result<SkillScoutResponse, String> {
     let json_payload = extract_json_payload(raw)?;
-    let mut parsed: SkillScoutResponse = serde_json::from_str(&json_payload)
+    let mut parsed: SkillScoutResponse = serde_json::from_str(json_payload)
         .map_err(|error| format!("Failed to parse skill scout JSON: {}", error))?;
 
     parsed.message = parsed.message.trim().to_string();
@@ -167,9 +204,8 @@ fn detect_ollama_models(client: &Client, base_url: &str) -> Result<Vec<LocalSkil
         .send()
         .map_err(|error| format!("Failed to contact Ollama: {}", error))?
         .error_for_status()
-        .map_err(|error| format!("Ollama returned an error: {}", error))?
-        .json::<OllamaTagsResponse>()
-        .map_err(|error| format!("Failed to parse Ollama models: {}", error))?;
+        .map_err(|error| format!("Ollama returned an error: {}", error))?;
+    let response: OllamaTagsResponse = model_json(response)?;
 
     Ok(response
         .models
@@ -195,9 +231,8 @@ fn detect_openai_models(
         .send()
         .map_err(|error| format!("Failed to contact {}: {}", provider_label, error))?
         .error_for_status()
-        .map_err(|error| format!("{} returned an error: {}", provider_label, error))?
-        .json::<OpenAiModelsResponse>()
-        .map_err(|error| format!("Failed to parse {} models: {}", provider_label, error))?;
+        .map_err(|error| format!("{} returned an error: {}", provider_label, error))?;
+    let response: OpenAiModelsResponse = model_json(response)?;
 
     Ok(response
         .data
@@ -234,17 +269,16 @@ fn chat_with_openai_compatible(
         .send()
         .map_err(|error| format!("Failed to call local model: {}", error))?
         .error_for_status()
-        .map_err(|error| format!("Local model returned an error: {}", error))?
-        .json::<OpenAiChatResponse>()
-        .map_err(|error| format!("Failed to parse local model response: {}", error))?;
+        .map_err(|error| format!("Local model returned an error: {}", error))?;
+    let response: OpenAiChatResponse = model_json(response)?;
 
     let message = response
         .choices
-        .first()
+        .into_iter()
+        .next()
         .ok_or_else(|| String::from("Local model response had no choices"))?
         .message
-        .content
-        .clone();
+        .content;
 
     extract_message_content(message)
 }
@@ -270,9 +304,8 @@ fn chat_with_ollama(
         .send()
         .map_err(|error| format!("Failed to call Ollama: {}", error))?
         .error_for_status()
-        .map_err(|error| format!("Ollama returned an error: {}", error))?
-        .json::<OllamaChatResponse>()
-        .map_err(|error| format!("Failed to parse Ollama response: {}", error))?;
+        .map_err(|error| format!("Ollama returned an error: {}", error))?;
+    let response: OllamaChatResponse = model_json(response)?;
 
     Ok(response.message.content)
 }
@@ -298,7 +331,7 @@ fn extract_message_content(content: Value) -> Result<String, String> {
     ))
 }
 
-fn extract_json_payload(raw: &str) -> Result<String, String> {
+fn extract_json_payload(raw: &str) -> Result<&str, String> {
     let trimmed = raw.trim();
     let without_fence = trimmed
         .strip_prefix("```json")
@@ -308,7 +341,7 @@ fn extract_json_payload(raw: &str) -> Result<String, String> {
         .unwrap_or(trimmed);
 
     if without_fence.starts_with('{') && without_fence.ends_with('}') {
-        return Ok(without_fence.to_string());
+        return Ok(without_fence);
     }
 
     let start = without_fence
@@ -318,7 +351,9 @@ fn extract_json_payload(raw: &str) -> Result<String, String> {
         .rfind('}')
         .ok_or_else(|| String::from("AI Install response did not include complete JSON"))?;
 
-    Ok(without_fence[start..=end].to_string())
+    without_fence
+        .get(start..=end)
+        .ok_or_else(|| "AI Install returned incomplete JSON".into())
 }
 
 fn normalize_recommendation(
@@ -345,6 +380,37 @@ fn normalize_recommendation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_or_reversed_fragments_return_an_error_without_panicking() {
+        for raw in [
+            "",
+            "No answer",
+            "{",
+            "}",
+            "} text {",
+            "Answer }\n\n{incomplete",
+        ] {
+            assert!(parse_skill_scout_response(raw).is_err());
+        }
+        let answer = parse_skill_scout_response(
+            r#"Here is the result. {"message":"  Done  ","recommendations":[]} End."#,
+        )
+        .unwrap();
+        assert_eq!(answer.message, "Done");
+    }
+
+    #[test]
+    fn response_boundary_accepts_a_complete_document_but_not_a_truncated_prefix() {
+        let mut bytes = br#"{"models":[{"name":"local"}]}"#.to_vec();
+        bytes.resize(MODEL_RESPONSE_LIMIT as usize, b' ');
+        let parsed: OllamaTagsResponse = model_json(&bytes[..]).unwrap();
+        assert_eq!(parsed.models[0].name, "local");
+        bytes.push(b' ');
+        assert!(model_json::<OllamaTagsResponse>(&bytes[..])
+            .unwrap_err()
+            .contains("4 MiB"));
+    }
 
     #[test]
     fn parses_plain_json_skill_scout_response() {
