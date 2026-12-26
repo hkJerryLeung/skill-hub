@@ -1,4 +1,5 @@
 mod categorizer;
+mod detached;
 pub mod local_scout;
 mod market;
 mod scanner;
