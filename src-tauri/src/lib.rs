@@ -1,6 +1,7 @@
 mod archive;
 mod categorizer;
 mod detached;
+mod library;
 pub mod local_scout;
 mod market;
 mod preview;
@@ -8,12 +9,12 @@ mod scanner;
 mod settings;
 mod transfer;
 
+use library::Library;
 use local_scout::{LocalSkillModel, SkillScoutRequest, SkillScoutResponse};
 use market::RemoteMarketEntry;
-use preview::PreviewRoots;
 use scanner::{AgentTarget, SkillInfo};
 use settings::{AppInfo, AppSettings, BrowserSessionState};
-use tauri::{Manager, Runtime};
+use tauri::{Manager, Runtime, State};
 
 fn focus_main_window<R: Runtime>(app: &tauri::AppHandle<R>) {
     if let Some(window) = app.get_webview_window("main") {
@@ -24,19 +25,25 @@ fn focus_main_window<R: Runtime>(app: &tauri::AppHandle<R>) {
 }
 
 #[tauri::command]
-fn scan_skills(roots: tauri::State<'_, PreviewRoots>) -> Result<Vec<SkillInfo>, String> {
-    let skills = scanner::scan_all_skills();
-    roots.replace(skills.as_deref().unwrap_or_default());
-    skills
+async fn scan_skills(library: State<'_, Library>) -> Result<Vec<SkillInfo>, String> {
+    let roots = library.previews.clone();
+    // Automatic registration repair is a write, even during a scan.
+    library
+        .run(move || {
+            let skills = scanner::scan_all_skills();
+            roots.replace(skills.as_deref().unwrap_or_default());
+            skills
+        })
+        .await
 }
 
 #[tauri::command]
 async fn read_skill_preview(
     skill_path: String,
     relative_path: String,
-    roots: tauri::State<'_, PreviewRoots>,
+    library: State<'_, Library>,
 ) -> Result<tauri::ipc::Response, String> {
-    let expected = roots.lookup(&skill_path)?;
+    let expected = library.previews.lookup(&skill_path)?;
     tauri::async_runtime::spawn_blocking(move || {
         preview::read(skill_path.as_ref(), &expected, relative_path.as_ref())
             .map(tauri::ipc::Response::new)
@@ -61,11 +68,15 @@ fn get_agent_targets() -> Vec<AgentTarget> {
 }
 
 #[tauri::command]
-fn fetch_remote_market(
+async fn fetch_remote_market(
     source: String,
     force_refresh: Option<bool>,
 ) -> Result<Vec<RemoteMarketEntry>, String> {
-    market::fetch_remote_market(&source, force_refresh.unwrap_or(false))
+    tauri::async_runtime::spawn_blocking(move || {
+        market::fetch_remote_market(&source, force_refresh.unwrap_or(false))
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
@@ -95,13 +106,18 @@ fn get_default_app_settings() -> AppSettings {
 }
 
 #[tauri::command]
-fn save_app_settings(settings_payload: AppSettings) -> Result<AppSettings, String> {
-    settings::save_settings(&settings_payload)
+async fn save_app_settings(
+    library: State<'_, Library>,
+    settings_payload: AppSettings,
+) -> Result<AppSettings, String> {
+    library
+        .run(move || settings::save_settings(&settings_payload))
+        .await
 }
 
 #[tauri::command]
-fn reconcile_shared_library_targets() -> Result<String, String> {
-    scanner::reconcile_shared_library_targets()
+async fn reconcile_shared_library_targets(library: State<'_, Library>) -> Result<String, String> {
+    library.run(scanner::reconcile_shared_library_targets).await
 }
 
 #[tauri::command]
@@ -125,72 +141,105 @@ fn get_app_info() -> Result<AppInfo, String> {
 }
 
 #[tauri::command]
-fn install_skill(source_path: String, target_agent: String) -> Result<String, String> {
-    scanner::install_skill(&source_path, &target_agent)
+async fn install_skill(
+    library: State<'_, Library>,
+    source_path: String,
+    target_agent: String,
+) -> Result<String, String> {
+    library
+        .run(move || scanner::install_skill(&source_path, &target_agent))
+        .await
 }
 
 #[tauri::command]
-fn install_skill_to_shared_category(
+async fn install_skill_to_shared_category(
+    library: State<'_, Library>,
     source_path: String,
     category_slug: String,
 ) -> Result<String, String> {
-    scanner::install_skill_to_shared_category(&source_path, &category_slug)
+    library
+        .run(move || scanner::install_skill_to_shared_category(&source_path, &category_slug))
+        .await
 }
 
 #[tauri::command]
-fn install_skill_from_github(
+async fn install_skill_from_github(
+    library: State<'_, Library>,
     github_url: String,
     target_agent: String,
     skill_name: Option<String>,
     market_source: Option<String>,
     market_url: Option<String>,
 ) -> Result<String, String> {
-    market::install_skill_from_github(
-        &github_url,
-        &target_agent,
-        skill_name.as_deref(),
-        market_source.as_deref(),
-        market_url.as_deref(),
-    )
+    library
+        .run(move || {
+            market::install_skill_from_github(
+                &github_url,
+                &target_agent,
+                skill_name.as_deref(),
+                market_source.as_deref(),
+                market_url.as_deref(),
+            )
+        })
+        .await
 }
 
 #[tauri::command]
-fn uninstall_skill(skill_path: String) -> Result<String, String> {
-    scanner::uninstall_skill(&skill_path)
+async fn uninstall_skill(
+    library: State<'_, Library>,
+    skill_path: String,
+) -> Result<String, String> {
+    library
+        .run(move || scanner::uninstall_skill(&skill_path))
+        .await
 }
 
 #[tauri::command]
-fn move_skill_to_bin(skill_path: String) -> Result<String, String> {
-    scanner::move_skill_to_bin(&skill_path)
+async fn move_skill_to_bin(
+    library: State<'_, Library>,
+    skill_path: String,
+) -> Result<String, String> {
+    library
+        .run(move || scanner::move_skill_to_bin(&skill_path))
+        .await
 }
 
 #[tauri::command]
-fn batch_migrate_skills(
+async fn batch_migrate_skills(
+    library: State<'_, Library>,
     skills: Vec<SkillInfo>,
     target_agent: String,
 ) -> Result<scanner::MigrationReport, String> {
-    scanner::batch_migrate_skills(skills, &target_agent)
+    library
+        .run(move || scanner::batch_migrate_skills(skills, &target_agent))
+        .await
 }
 
 #[tauri::command]
-fn move_shared_skill_to_category(
+async fn move_shared_skill_to_category(
+    library: State<'_, Library>,
     skill_path: String,
     category_slug: String,
 ) -> Result<String, String> {
-    scanner::move_shared_skill_to_category(&skill_path, &category_slug)
+    library
+        .run(move || scanner::move_shared_skill_to_category(&skill_path, &category_slug))
+        .await
 }
 
 #[tauri::command]
-fn auto_categorize_shared_skills(
+async fn auto_categorize_shared_skills(
+    library: State<'_, Library>,
     skill_paths: Vec<String>,
 ) -> Result<scanner::ClassificationReport, String> {
-    scanner::auto_categorize_shared_skills(skill_paths)
+    library
+        .run(move || scanner::auto_categorize_shared_skills(skill_paths))
+        .await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .manage(PreviewRoots::default())
+        .manage(Library::default())
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             focus_main_window(app);
         }))

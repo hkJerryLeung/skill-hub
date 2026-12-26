@@ -2455,7 +2455,7 @@ mod tests {
 
     #[test]
     fn preview_command_returns_raw_bytes_only_after_scan_and_expires_on_rescan() {
-        use crate::PreviewRoots;
+        use crate::Library;
         use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponseBody};
         use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets};
         use tauri::webview::InvokeRequest;
@@ -2466,10 +2466,12 @@ mod tests {
             fs::write(skill.join("image.png"), payload).unwrap();
 
             let app = mock_builder()
-                .manage(PreviewRoots::default())
+                .manage(Library::default())
                 .invoke_handler(tauri::generate_handler![
                     crate::scan_skills,
-                    crate::read_skill_preview
+                    crate::read_skill_preview,
+                    crate::move_skill_to_bin,
+                    crate::batch_migrate_skills
                 ])
                 .build(mock_context(noop_assets()))
                 .unwrap();
@@ -2515,6 +2517,29 @@ mod tests {
             invoke("scan_skills", serde_json::json!({})).unwrap();
             fs::rename(&moved, &skill).unwrap();
             assert!(preview().is_err());
+            invoke("scan_skills", serde_json::json!({})).unwrap();
+            invoke("move_skill_to_bin", serde_json::json!({"skillPath": skill})).unwrap();
+            assert!(!skill.exists());
+            assert!(preview().is_err());
+            let rows: Vec<SkillInfo> = invoke("scan_skills", serde_json::json!({}))
+                .unwrap()
+                .deserialize()
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].agent, "Bin");
+            let bin_path = rows[0].path.clone();
+            let report: serde_json::Value = invoke(
+                "batch_migrate_skills",
+                serde_json::json!({
+                    "skills": rows, "targetAgent": "Codex"
+                }),
+            )
+            .unwrap()
+            .deserialize()
+            .unwrap();
+            assert_eq!(report["succeeded"], serde_json::json!([bin_path]));
+            assert_eq!(report["failures"], serde_json::json!([]));
+            assert_eq!(fs::read(skill.join("image.png")).unwrap(), payload);
         });
     }
 
