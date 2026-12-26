@@ -162,6 +162,52 @@ for (const engine of [chromium, webkit]) {
       });
     }
 
+    for (const [target, command, batch] of [
+      ["Bin", "move_skill_to_bin", "partial"],
+      ["Bin", "move_skill_to_bin", "failed"],
+      ["Bin", "move_skill_to_bin", "successful"],
+      ["Cursor", "batch_migrate_skills", "partial"],
+      ["Cursor", "batch_migrate_skills", "successful"],
+      ["data-analysis", "move_shared_skill_to_category", "partial"],
+      ["data-analysis", "move_shared_skill_to_category", "successful"],
+    ]) {
+      await check(target + " reports the results of a " + batch + " move", { ...desktop, batch }, async ({ page, calls }) => {
+        await page.locator('[data-agent-key="Shared Library"]').click();
+        const rows = page.locator(".skill-card");
+        const demo = rows.filter({ hasText: "Demo" });
+        await demo.click({ modifiers: ["Shift"] });
+        await rows.filter({ hasText: "Another" }).click({ modifiers: ["Shift"] });
+        assert.equal(await page.locator(".multi-selected").count(), 2);
+        const item = await demo.boundingBox();
+        const selector = target === "data-analysis"
+          ? '[data-drop-target="shared-category:data-analysis"]'
+          : '[data-agent-key="' + target + '"]';
+        const dest = await page.locator(selector).boundingBox();
+        await page.mouse.move(item.x + 12, item.y + 16);
+        await page.mouse.down();
+        await page.mouse.move(dest.x + 10, dest.y + 10, { steps: 6 });
+        await page.locator(selector + ".drag-over").waitFor();
+        await page.mouse.up();
+        await page.locator(".toast").waitFor();
+        const message = await page.locator(".toast").innerText();
+        assert.equal((await calls("plugin:dialog|message")).length, 1);
+        assert.equal((await calls(command)).length, target === "Cursor" ? 1 : 2);
+        assert.equal((await calls("scan_skills")).length, 2);
+        if (batch === "successful") {
+          assert.match(message, /Moved 2 skills/);
+          assert.equal(await page.locator(".toast.success").count(), 1);
+          assert.equal(await page.locator(".multi-selected").count(), 0);
+          assert.equal(await rows.count(), target === "data-analysis" ? 3 : 1);
+          return;
+        }
+        assert.match(message, batch === "partial" ? /1 of 2/ : /0 of 2/);
+        assert.match(message, /Demo.*Magpie/);
+        assert.equal(await page.locator(".toast.error").count(), 1);
+        assert.equal(await page.locator(".multi-selected").count(), batch === "partial" ? 1 : 2);
+        assert.match(await demo.getAttribute("class"), /multi-selected/);
+      });
+    }
+
     for (const file of ["test.png", "sample.html", "large.md"]) {
       await check("keyboard open, preview and close " + file, { ...desktop, file }, async ({ page, calls }) => {
         const row = page.locator(".skill-card").first();

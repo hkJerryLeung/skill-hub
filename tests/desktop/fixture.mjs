@@ -5,7 +5,7 @@ import { resolve, sep } from "node:path";
 
 const dist = resolve("dist");
 
-function mockDesktop({ theme, broken, file }) {
+function mockDesktop({ theme, broken, file, batch }) {
   const rows = ["Shared Library", "Claude Code", "Codex", "Bin"].map((agent) => ({
     agent,
     name: agent === "Bin" ? "Removed" : "Demo",
@@ -21,6 +21,17 @@ function mockDesktop({ theme, broken, file }) {
     source: null,
   }));
   rows.push({ ...rows[0], name: "Another", path: "/shared/other", canonical_path: "/shared/other" });
+  if (batch) {
+    rows.push({ ...rows[0], name: "Archive", path: "/shared/data/archive", canonical_path: "/shared/data/archive", category: "data-analysis" });
+  }
+  function move(path, destination, category = null) {
+    const item = rows.find((row) => row.path === path);
+    if (!batch || !item) throw new Error("Unexpected transfer");
+    if (batch === "failed" || (batch === "partial" && item.name === "Demo")) throw new Error("Item is managed by Magpie");
+    const next = "/" + destination + "/" + item.name;
+    rows[rows.indexOf(item)] = { ...item, path: next, canonical_path: next, agent: destination, category };
+    return "Moved";
+  }
   const settings = {
     shared_library_path: "/shared", bin_path: "/bin", theme_mode: theme,
     reduce_motion: true, categorization_enabled: false, categorization_base_url: "",
@@ -49,7 +60,7 @@ function mockDesktop({ theme, broken, file }) {
       switch (command) {
         case "scan_skills":
           if (mock.failed === "invalid_folder") throw new Error("Invalid Bin path");
-          return rows;
+          return rows.map((row) => ({ ...row }));
         case "get_agent_targets": return rows.slice(0, -1).map(({ agent, path }) => ({ name: agent, path, exists: true }));
         case "get_app_settings": return mock.failed === "invalid_folder"
           ? { ...settings, folder_warning: "Invalid Bin path. Review the suggested folders and save to resume scanning." }
@@ -71,7 +82,21 @@ function mockDesktop({ theme, broken, file }) {
             return Uint8Array.from(atob(png), (c) => c.charCodeAt(0)).buffer;
           }
           return new TextEncoder().encode("<b>Sample 文字</b>").buffer;
-        case "plugin:dialog|message": return "Cancel";
+        case "plugin:dialog|message": return batch ? "Ok" : "Cancel";
+        case "move_skill_to_bin": return move(args.skillPath, "Bin");
+        case "move_shared_skill_to_category": return move(args.skillPath, "Shared Library", args.categorySlug);
+        case "batch_migrate_skills": {
+          const report = { succeeded: [], failures: [] };
+          for (const skill of args.skills) {
+            try {
+              move(skill.path, args.targetAgent);
+              report.succeeded.push(skill.path);
+            } catch (error) {
+              report.failures.push({ path: skill.path, name: skill.name, error: String(error) });
+            }
+          }
+          return report;
+        }
         case "detect_local_skill_models":
         case "chat_with_local_skill_scout":
           return new Promise((resolve, reject) => {
@@ -107,7 +132,7 @@ export async function withDesktop(browser, options, run) {
     const page = await context.newPage();
     page.setDefaultTimeout(5000);
     page.on("pageerror", (error) => errors.push(error.message));
-    await page.addInitScript(mockDesktop, { theme, broken, file });
+    await page.addInitScript(mockDesktop, { theme, broken, file, batch: options.batch });
     await page.goto("http://skill.test/");
     await page.locator(".loading-container").waitFor({ state: "hidden" });
     const button = (name) => page.getByRole("button", { name, exact: true });

@@ -158,7 +158,10 @@ fn move_skill_to_bin(skill_path: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn batch_migrate_skills(skills: Vec<SkillInfo>, target_agent: String) -> Result<String, String> {
+fn batch_migrate_skills(
+    skills: Vec<SkillInfo>,
+    target_agent: String,
+) -> Result<scanner::MigrationReport, String> {
     scanner::batch_migrate_skills(skills, &target_agent)
 }
 
@@ -171,7 +174,9 @@ fn move_shared_skill_to_category(
 }
 
 #[tauri::command]
-fn auto_categorize_shared_skills(skill_paths: Vec<String>) -> Result<String, String> {
+fn auto_categorize_shared_skills(
+    skill_paths: Vec<String>,
+) -> Result<scanner::ClassificationReport, String> {
     scanner::auto_categorize_shared_skills(skill_paths)
 }
 

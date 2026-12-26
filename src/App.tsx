@@ -72,6 +72,29 @@ interface Toast {
   type: "success" | "error";
 }
 
+interface MigrationReport {
+  succeeded: string[];
+  failures: { path: string; name: string; error: string }[];
+}
+
+// Filesystem changes must stay sequential. Keep going after an individual
+// conflict so a bad registration cannot suppress later independent moves.
+const moveEach = async (
+  batch: SkillInfo[],
+  move: (skill: SkillInfo) => Promise<string>,
+): Promise<MigrationReport> => {
+  const report: MigrationReport = { succeeded: [], failures: [] };
+  for (const skill of batch) {
+    try {
+      await move(skill);
+      report.succeeded.push(skill.path);
+    } catch (error) {
+      report.failures.push({ path: skill.path, name: skill.name, error: String(error) });
+    }
+  }
+  return report;
+};
+
 interface PointerDragState {
   skill: SkillInfo;
   startX: number;
@@ -808,7 +831,6 @@ function App() {
       allowSelectedFallback: !!options?.allowSelectedFallback,
     });
 
-
     if (batch.length === 0) return;
 
     if (movableBatch.length === 0) {
@@ -822,141 +844,76 @@ function App() {
     currentDropTargetRef.current = null;
   };
 
-  const executeMoveToBinBatch = async (movableBatch: SkillInfo[]) => {
-    if (movableBatch.length === 0) return;
-
-    const shouldContinue = await confirmIfNeeded(
-      `Move ${movableBatch.length} skill${
-        movableBatch.length === 1 ? "" : "s"
-      } to Bin?`,
-      appSettings?.confirm_before_uninstall ?? true,
-    );
-    if (!shouldContinue) {
-      setDragOverTarget(null);
-      return;
-    }
-
-    migrationInFlightRef.current = true;
-    try {
-      let moved = 0;
-      const errors: string[] = [];
-      for (const skill of movableBatch) {
-        try {
-          await invoke<string>("move_skill_to_bin", {
-            skillPath: skill.path,
-          });
-          moved += 1;
-        } catch (error) {
-          errors.push(`'${skill.name}': ${String(error)}`);
-        }
-      }
-
-      if (moved > 0) {
-        showToast(
-          errors.length > 0
-            ? `Moved ${moved} skills to Bin (${errors.length} failed)`
-            : `Moved ${moved} skills to Bin`,
-          "success",
-        );
-      } else if (errors.length > 0) {
-        showToast(`Move to Bin failed: ${errors.join("; ")}`, "error");
-      }
-
-      const movedPaths = new Set(movableBatch.map((skill) => skill.path));
-      const selectedWasMoved = selected ? movedPaths.has(selected.path) : false;
-      if (selectedWasMoved) {
-        closeDetail();
-      }
-      setSelectedIds(new Set());
-      await refreshSkills({ reloadSelected: !selectedWasMoved && !!selected });
-      await refreshMeta();
-    } finally {
-      migrationInFlightRef.current = false;
-    }
-  };
-
-  const executeMigrationBatch = async (
-    movableBatch: SkillInfo[],
-    targetKey: AgentFilter,
+  const runMigration = async (
+    batch: SkillInfo[],
+    target: string,
+    ask: boolean,
+    move: () => Promise<MigrationReport>,
   ) => {
-    if (movableBatch.length === 0) return;
-
-    const shouldContinue = await confirmIfNeeded(
-      `Move ${movableBatch.length} skill${
-        movableBatch.length === 1 ? "" : "s"
-      } to ${targetKey}?`,
-      !!appSettings?.confirm_before_batch_migrate,
-    );
-    if (!shouldContinue) {
-      setDragOverTarget(null);
-      return;
-    }
-
+    if (batch.length === 0 || migrationInFlightRef.current) return;
     migrationInFlightRef.current = true;
+    const label = batch.length === 1 ? "skill" : "skills";
     try {
-      const result = await invoke<string>("batch_migrate_skills", {
-        skills: movableBatch,
-        targetAgent: targetKey,
-      });
-      showToast(result, "success");
-      setSelectedIds(new Set());
-      await refreshSkills({ reloadSelected: !!selected });
-    } catch (err) {
-      showToast(String(err), "error");
-    } finally {
-      migrationInFlightRef.current = false;
-    }
-  };
+      const confirmed = await confirmIfNeeded(
+        `Move ${batch.length} ${label} to ${target}?`,
+        ask,
+      );
+      if (!confirmed) return;
 
-  const executeSharedCategoryBatch = async (
-    movableBatch: SkillInfo[],
-    categorySlug: string,
-  ) => {
-    if (movableBatch.length === 0) return;
-
-    const categoryLabel =
-      getSharedLibraryCategoryLabel(categorySlug) ?? categorySlug;
-    const shouldContinue = await confirmIfNeeded(
-      `Move ${movableBatch.length} skill${
-        movableBatch.length === 1 ? "" : "s"
-      } to ${categoryLabel}?`,
-      !!appSettings?.confirm_before_batch_migrate,
-    );
-    if (!shouldContinue) {
-      setDragOverTarget(null);
-      return;
-    }
-
-    migrationInFlightRef.current = true;
-    try {
-      let moved = 0;
-      for (const skill of movableBatch) {
-        if (skill.agent === "Shared Library") {
-          await invoke<string>("move_shared_skill_to_category", {
-            skillPath: skill.path,
-            categorySlug,
-          });
-        } else {
-          await invoke<string>("install_skill_to_shared_category", {
-            sourcePath: skill.path,
-            categorySlug,
-          });
-        }
-        moved += 1;
-      }
-
-      showToast(`Moved ${moved} skills to ${categoryLabel}`, "success");
-      setSelectedIds(new Set());
-      await Promise.all([
-        refreshSkills({ reloadSelected: !!selected }),
+      const report = await move();
+      const moved = new Set(report.succeeded);
+      setSelectedIds((current) => new Set([...current].filter((id) => !moved.has(id))));
+      // A command can fail after doing part of the work. Reload once, even
+      // when the entire batch failed. Keep unrelated active details intact.
+      const current = selectedSkillRef.current;
+      if (target === "Bin" && current && moved.has(current.path)) closeDetail();
+      const [scanned, meta] = await Promise.all([
+        refreshSkills({ reloadSelected: true }),
         refreshMeta(),
       ]);
+      const first = report.failures[0];
+      if (first) {
+        const summary = `Moved ${moved.size} of ${batch.length} ${label} to ${target}.`;
+        const reason = `${first.name} failed. ${first.error}`;
+        const remaining = report.failures.length - 1;
+        const extra = remaining > 0 ? ` ${remaining} more failed.` : "";
+        const stale = scanned && meta ? "" : " Refresh to check the library.";
+        showToast(summary + " " + reason + extra + stale, "error");
+      } else if (scanned && meta) {
+        showToast(`Moved ${moved.size} ${label} to ${target}`, "success");
+      }
     } catch (error) {
       showToast(String(error), "error");
     } finally {
       migrationInFlightRef.current = false;
+      setDragOverTarget(null);
     }
   };
+
+  const executeMoveToBinBatch = (batch: SkillInfo[]) =>
+    runMigration(batch, "Bin", appSettings?.confirm_before_uninstall ?? true, () =>
+      moveEach(batch, (skill) =>
+        invoke<string>("move_skill_to_bin", { skillPath: skill.path }),
+      ),
+    );
+
+  const executeMigrationBatch = (batch: SkillInfo[], target: AgentFilter) =>
+    runMigration(batch, target, appSettings?.confirm_before_batch_migrate ?? true, () =>
+      invoke<MigrationReport>("batch_migrate_skills", { skills: batch, targetAgent: target }),
+    );
+
+  const executeSharedCategoryBatch = (batch: SkillInfo[], categorySlug: string) =>
+    runMigration(
+      batch,
+      getSharedLibraryCategoryLabel(categorySlug) ?? categorySlug,
+      appSettings?.confirm_before_batch_migrate ?? true,
+      () =>
+        moveEach(batch, (skill) =>
+          skill.agent === "Shared Library"
+            ? invoke<string>("move_shared_skill_to_category", { skillPath: skill.path, categorySlug })
+            : invoke<string>("install_skill_to_shared_category", { sourcePath: skill.path, categorySlug }),
+        ),
+    );
 
   const handleDragEnd = () => {
     const fallbackTarget = resolveDragEndFallbackTarget({
@@ -1487,8 +1444,11 @@ function App() {
 
     setAutoCategorizing(true);
     try {
-      const result = await invoke<string>("auto_categorize_shared_skills", { skillPaths });
-      showToast(result, "success");
+      const result = await invoke<{ message: string; failed: number }>(
+        "auto_categorize_shared_skills",
+        { skillPaths },
+      );
+      showToast(result.message, result.failed ? "error" : "success");
       await Promise.all([
         refreshSkills({ reloadSelected: !!selected }),
         refreshMeta(),

@@ -1673,7 +1673,15 @@ pub fn install_skill_to_shared_category(
     Ok(format_shared_sync_message(&skill_name, &sync))
 }
 
-pub fn auto_categorize_shared_skills(skill_paths: Vec<String>) -> Result<String, String> {
+#[derive(Debug, Serialize)]
+pub struct ClassificationReport {
+    pub message: String,
+    pub failed: usize,
+}
+
+pub fn auto_categorize_shared_skills(
+    skill_paths: Vec<String>,
+) -> Result<ClassificationReport, String> {
     let settings = settings::load_settings()?;
     if !settings.categorization_enabled {
         return Err(String::from("Categorization is disabled in Settings"));
@@ -1767,10 +1775,12 @@ pub fn auto_categorize_shared_skills(skill_paths: Vec<String>) -> Result<String,
         }
     }
 
-    Ok(format!(
-        "Auto-categorized {} skills, {} unchanged, {} manual skipped, {} failed",
-        recategorized, unchanged, skipped_manual, failed
-    ))
+    Ok(ClassificationReport {
+        message: format!(
+            "Auto-categorized {recategorized} skills, {unchanged} unchanged, {skipped_manual} manual skipped, {failed} failed"
+        ),
+        failed,
+    })
 }
 
 pub fn reconcile_shared_library_targets() -> Result<String, String> {
@@ -2220,19 +2230,33 @@ pub fn uninstall_skill(skill_path: &str) -> Result<String, String> {
     }
 }
 
-/// Batch migrate skills
-pub fn batch_migrate_skills(skills: Vec<SkillInfo>, target_agent: &str) -> Result<String, String> {
-    let mut success_count = 0;
-    let mut errors: Vec<String> = Vec::new();
+#[derive(Debug, Serialize)]
+pub struct MigrationFailure {
+    path: String,
+    name: String,
+    error: String,
+}
+
+#[derive(Default, Debug, Serialize)]
+pub struct MigrationReport {
+    succeeded: Vec<String>,
+    failures: Vec<MigrationFailure>,
+}
+
+/// Report each original row by path. Two different installations can have
+/// the same display name, so a human-readable count alone is insufficient.
+pub fn batch_migrate_skills(
+    skills: Vec<SkillInfo>,
+    target_agent: &str,
+) -> Result<MigrationReport, String> {
+    settings::load_settings()?;
+    let mut report = MigrationReport::default();
 
     for skill in skills {
         let source_path = Path::new(&skill.path);
-        if !source_path.exists() && !source_path.is_symlink() {
-            errors.push(format!("'{}' not found", skill.name));
-            continue;
-        }
-
-        let result = if skill.agent == BIN_AGENT_NAME {
+        let result = if !source_path.exists() && !source_path.is_symlink() {
+            Err("Skill not found".to_string())
+        } else if skill.agent == BIN_AGENT_NAME {
             if target_agent == "Shared Library" {
                 restore_bin_skill_to_shared_library(&skill.path)
             } else {
@@ -2245,25 +2269,16 @@ pub fn batch_migrate_skills(skills: Vec<SkillInfo>, target_agent: &str) -> Resul
         };
 
         match result {
-            Ok(_) => success_count += 1,
-            Err(e) => errors.push(format!("'{}': {}", skill.name, e)),
+            Ok(_) => report.succeeded.push(skill.path),
+            Err(error) => report.failures.push(MigrationFailure {
+                path: skill.path,
+                name: skill.name,
+                error,
+            }),
         }
     }
 
-    if success_count > 0 && errors.is_empty() {
-        Ok(format!("Migrated {} skills", success_count))
-    } else if success_count > 0 {
-        Ok(format!(
-            "Migrated {} skills ({} failed: {})",
-            success_count,
-            errors.len(),
-            errors.join("; ")
-        ))
-    } else if !errors.is_empty() {
-        Err(format!("Migration failed: {}", errors.join("; ")))
-    } else {
-        Ok(String::from("No skills to migrate"))
-    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -3345,6 +3360,32 @@ mod tests {
                 (String::from("delta-local"), false),
             ]
         );
+    }
+
+    #[test]
+    fn migration_results_identify_failed_paths_and_continue_after_an_error() {
+        with_temp_home(|home| {
+            let source = home.join(".codex/skills");
+            let library = home.join(".config/magpie/library/skills/managed");
+            create_skill(&library);
+            create_skill(&source.join("ok"));
+            symlink_dir(&library, &source.join("managed"));
+            let rows = ["missing", "managed", "ok"].map(|item| {
+                test_skill(
+                    "Same name",
+                    source.join(item).to_str().unwrap(),
+                    item == "managed",
+                )
+            });
+            let report = batch_migrate_skills(rows.to_vec(), "Shared Library").unwrap();
+            assert_eq!(report.succeeded, [rows[2].path.clone()]);
+            assert_eq!(report.failures.len(), 2);
+            assert_eq!(report.failures[0].path, rows[0].path);
+            assert_eq!(report.failures[1].path, rows[1].path);
+            assert!(report.failures[1].error.contains("Magpie"));
+            assert_eq!(fs::read_link(&rows[1].path).unwrap(), library);
+            assert!(home.join("SharedSkills/uncategorized/ok/SKILL.md").exists());
+        });
     }
 
     #[test]
