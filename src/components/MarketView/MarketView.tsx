@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   CloseIcon,
@@ -103,7 +103,8 @@ export function MarketView({
   onInstallLocalScoutRecommendation,
   installingLocalScoutKey,
 }: MarketViewProps) {
-  const [modelSettingsOpen, setModelSettingsOpen] = useState(false);
+  const modelDialog = useRef<HTMLDialogElement>(null);
+  const modelButton = useRef<HTMLButtonElement>(null);
   const canAskLocalScout =
     !localScoutLoading &&
     localScoutBaseUrl.trim() !== "" &&
@@ -162,9 +163,11 @@ export function MarketView({
           </div>
 
           <button
+            ref={modelButton}
             type="button"
             className="market-btn"
-            onClick={() => setModelSettingsOpen(true)}
+            aria-haspopup="dialog"
+            onClick={() => modelDialog.current?.showModal()}
           >
             <SettingsIcon size={14} className="btn-icon" />
             Model settings
@@ -172,7 +175,7 @@ export function MarketView({
         </div>
 
         <div className="ai-install-chat">
-          <div className="ai-install-thread">
+          <div className="ai-install-thread" aria-live="polite">
             {localScoutLastPrompt === "" &&
             !localScoutResponse &&
             !localScoutLoading &&
@@ -251,104 +254,116 @@ export function MarketView({
           </form>
         </div>
 
-        {modelSettingsOpen ? (
-          <div
-            className="ai-install-settings-backdrop"
-            onMouseDown={(event) => {
-              if (event.target === event.currentTarget) {
-                setModelSettingsOpen(false);
-              }
-            }}
-          >
-            <section
-              className="ai-install-settings-dialog"
-              role="dialog"
-              aria-modal="true"
-              aria-labelledby="ai-install-settings-title"
-            >
-              <div className="ai-install-settings-header">
-                <h3 id="ai-install-settings-title">Model settings</h3>
-                <button
-                  type="button"
-                  className="market-icon-btn"
-                  aria-label="Close model settings"
-                  onClick={() => setModelSettingsOpen(false)}
+        <dialog
+          ref={modelDialog}
+          className="ai-install-settings-backdrop"
+          aria-labelledby="ai-install-settings-title"
+          onClose={() => modelButton.current?.focus()}
+          onKeyDown={(event) => {
+            if (event.key !== "Tab") return;
+            const fields = event.currentTarget.querySelectorAll<HTMLElement>(
+              "button:enabled, select:enabled, input:enabled",
+            );
+            const first = fields[0];
+            const last = fields[fields.length - 1];
+            if (!first || !last) return;
+            if (event.shiftKey && event.target === first) {
+              event.preventDefault();
+              last.focus();
+            } else if (!event.shiftKey && event.target === last) {
+              event.preventDefault();
+              first.focus();
+            }
+          }}
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) {
+              event.currentTarget.close();
+            }
+          }}
+        >
+          <section className="ai-install-settings-dialog">
+            <div className="ai-install-settings-header">
+              <h3 id="ai-install-settings-title">Model settings</h3>
+              <button
+                type="button"
+                className="market-icon-btn"
+                aria-label="Close model settings"
+                onClick={() => modelDialog.current?.close()}
+              >
+                <CloseIcon size={16} />
+              </button>
+            </div>
+
+            <div className="ai-scout-grid">
+              <label className="github-field full">
+                <span>Detected model</span>
+                <select
+                  value={localScoutModelId}
+                  onChange={(event) => onSelectLocalScoutModel(event.target.value)}
                 >
-                  <CloseIcon size={16} />
-                </button>
-              </div>
+                  <option value="">Manual configuration</option>
+                  {localScoutModels.map((model) => (
+                    <option key={model.id} value={model.id}>
+                      {model.provider_label} / {model.model}
+                    </option>
+                  ))}
+                </select>
+              </label>
 
-              <div className="ai-scout-grid">
-                <label className="github-field full">
-                  <span>Detected model</span>
-                  <select
-                    value={localScoutModelId}
-                    onChange={(event) => onSelectLocalScoutModel(event.target.value)}
-                  >
-                    <option value="">Manual configuration</option>
-                    {localScoutModels.map((model) => (
-                      <option key={model.id} value={model.id}>
-                        {model.provider_label} / {model.model}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label className="github-field">
-                  <span>Provider</span>
-                  <select
-                    value={localScoutProvider}
-                    onChange={(event) =>
-                      setLocalScoutProvider(event.target.value as LocalSkillModel["provider"])
-                    }
-                  >
-                    <option value="openai_compatible">OpenAI-compatible</option>
-                    <option value="ollama">Ollama</option>
-                  </select>
-                </label>
-
-                <label className="github-field">
-                  <span>Base URL</span>
-                  <input
-                    type="url"
-                    value={localScoutBaseUrl}
-                    onChange={(event) => setLocalScoutBaseUrl(event.target.value)}
-                    placeholder="http://localhost:1234/v1"
-                  />
-                </label>
-
-                <label className="github-field full">
-                  <span>Model</span>
-                  <input
-                    type="text"
-                    value={localScoutModel}
-                    onChange={(event) => setLocalScoutModel(event.target.value)}
-                    placeholder="llama3.2, qwen, mistral, or your local model id"
-                  />
-                </label>
-              </div>
-
-              <div className="market-callout-actions">
-                <button
-                  type="button"
-                  className="market-btn"
-                  onClick={onRefreshLocalScoutModels}
-                  disabled={localScoutDetecting}
+              <label className="github-field">
+                <span>Provider</span>
+                <select
+                  value={localScoutProvider}
+                  onChange={(event) =>
+                    setLocalScoutProvider(event.target.value as LocalSkillModel["provider"])
+                  }
                 >
-                  <RefreshIcon size={14} className="btn-icon" />
-                  {localScoutDetecting ? "Detecting..." : "Detect models"}
-                </button>
-                <button
-                  type="button"
-                  className="market-btn primary"
-                  onClick={() => setModelSettingsOpen(false)}
-                >
-                  Apply
-                </button>
-              </div>
-            </section>
-          </div>
-        ) : null}
+                  <option value="openai_compatible">OpenAI-compatible</option>
+                  <option value="ollama">Ollama</option>
+                </select>
+              </label>
+
+              <label className="github-field">
+                <span>Base URL</span>
+                <input
+                  type="url"
+                  value={localScoutBaseUrl}
+                  onChange={(event) => setLocalScoutBaseUrl(event.target.value)}
+                  placeholder="http://localhost:1234/v1"
+                />
+              </label>
+
+              <label className="github-field full">
+                <span>Model</span>
+                <input
+                  type="text"
+                  value={localScoutModel}
+                  onChange={(event) => setLocalScoutModel(event.target.value)}
+                  placeholder="llama3.2, qwen, mistral, or your local model id"
+                />
+              </label>
+            </div>
+
+            <div className="market-callout-actions">
+              <button
+                type="button"
+                className="market-btn"
+                onClick={onRefreshLocalScoutModels}
+                disabled={localScoutDetecting}
+              >
+                <RefreshIcon size={14} className="btn-icon" />
+                {localScoutDetecting ? "Detecting..." : "Detect models"}
+              </button>
+              <button
+                type="button"
+                className="market-btn primary"
+                onClick={() => modelDialog.current?.close()}
+              >
+                Apply
+              </button>
+            </div>
+          </section>
+        </dialog>
       </div>
     );
   }

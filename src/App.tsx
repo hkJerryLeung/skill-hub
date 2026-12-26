@@ -149,6 +149,9 @@ function App() {
   const [localScoutModels, setLocalScoutModels] = useState<LocalSkillModel[]>([]);
   const [localScoutModelId, setLocalScoutModelId] = useState("");
   const [localScoutDetecting, setLocalScoutDetecting] = useState(false);
+  const scoutDetectionStarted = useRef(false);
+  const scoutConfigurationRevision = useRef(0);
+  const [scoutDetectionError, setScoutDetectionError] = useState<string | null>(null);
   const [localScoutProvider, setLocalScoutProvider] = useState<LocalSkillModel["provider"]>("openai_compatible");
   const [localScoutBaseUrl, setLocalScoutBaseUrl] = useState("http://localhost:1234/v1");
   const [localScoutModel, setLocalScoutModel] = useState("");
@@ -485,28 +488,39 @@ function App() {
   };
 
   const loadLocalScoutModels = async () => {
+    if (localScoutDetecting) return;
+    scoutDetectionStarted.current = true;
+    const revision = scoutConfigurationRevision.current;
     setLocalScoutDetecting(true);
-    setLocalScoutError(null);
+    setScoutDetectionError(null);
     try {
       const detected = await invoke<LocalSkillModel[]>("detect_local_skill_models");
       setLocalScoutModels(detected);
-      if (detected.length > 0 && localScoutModel.trim() === "") {
+      // Discovery may finish after the user has edited even just the endpoint.
+      if (scoutConfigurationRevision.current !== revision) return;
+      if (revision === 0 && detected.length > 0 && localScoutModel.trim() === "") {
         applyLocalScoutModel(detected[0]);
       }
       if (detected.length === 0) {
-        setLocalScoutError(
+        setScoutDetectionError(
           "No local models were detected. Start Ollama, LM Studio, or enter an OpenAI-compatible endpoint manually.",
         );
       }
     } catch (error) {
-      setLocalScoutError(String(error));
+      if (scoutConfigurationRevision.current === revision) setScoutDetectionError(String(error));
     } finally {
       setLocalScoutDetecting(false);
     }
   };
 
+  const markScoutConfigurationEdited = () => {
+    scoutConfigurationRevision.current += 1;
+    setScoutDetectionError(null);
+    setLocalScoutModelId("");
+  };
+
   const handleSelectLocalScoutModel = (id: string) => {
-    setLocalScoutModelId(id);
+    markScoutConfigurationEdited();
     const selectedModel = localScoutModels.find((model) => model.id === id);
     if (selectedModel) {
       applyLocalScoutModel(selectedModel);
@@ -514,26 +528,24 @@ function App() {
   };
 
   const handleLocalScoutProviderChange = (value: LocalSkillModel["provider"]) => {
-    setLocalScoutModelId("");
+    markScoutConfigurationEdited();
     setLocalScoutProvider(value);
   };
 
   const handleLocalScoutBaseUrlChange = (value: string) => {
-    setLocalScoutModelId("");
+    markScoutConfigurationEdited();
     setLocalScoutBaseUrl(value);
   };
 
   const handleLocalScoutModelChange = (value: string) => {
-    setLocalScoutModelId("");
+    markScoutConfigurationEdited();
     setLocalScoutModel(value);
   };
 
   useEffect(() => {
-    if (discoverView !== "AI Install") return;
-    if (localScoutModels.length > 0 || localScoutDetecting) return;
-
+    if (discoverView !== "AI Install" || scoutDetectionStarted.current) return;
     void loadLocalScoutModels();
-  }, [discoverView, localScoutModels.length, localScoutDetecting]);
+  }, [discoverView]);
 
   useEffect(() => {
     if (!isDragging) {
@@ -1073,9 +1085,11 @@ function App() {
 
   const handleAskLocalScout = async () => {
     const prompt = localScoutPrompt.trim();
-    if (prompt === "") return;
+    if (prompt === "" || localScoutLoading) return;
 
     setLocalScoutLastPrompt(prompt);
+    setLocalScoutResponse(null);
+    setScoutDetectionError(null);
     setLocalScoutLoading(true);
     setLocalScoutError(null);
     try {
@@ -1753,7 +1767,7 @@ function App() {
             localScoutLastPrompt={localScoutLastPrompt}
             localScoutResponse={localScoutResponse}
             localScoutLoading={localScoutLoading}
-            localScoutError={localScoutError}
+            localScoutError={localScoutError ?? scoutDetectionError}
             onRefreshLocalScoutModels={loadLocalScoutModels}
             onAskLocalScout={handleAskLocalScout}
             onInstallLocalScoutRecommendation={handleInstallLocalScoutRecommendation}
