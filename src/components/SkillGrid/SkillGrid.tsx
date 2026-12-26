@@ -1,3 +1,4 @@
+import { memo } from "react";
 import './SkillGrid.css';
 import { SearchIcon } from '../Icons/Icons'; // We'll use SearchIcon for the empty state
 import { getSkillId } from '../../lib/skillIdentity';
@@ -33,6 +34,29 @@ interface SkillGridProps {
   onSharedCategoryDrop: (e: React.DragEvent, slug: string) => void;
 }
 
+const SkillCells = memo(function SkillCells({ skill }: { skill: SkillInfo }) {
+  const purpose = buildSkillPurposeComparison(skill);
+  return (
+    <>
+      <div className="skill-list-cell skill-list-skill" role="cell">
+        <span className="skill-list-cell-label">Skill</span>
+        <div className="skill-card-header">
+          <span className="skill-card-name">{skill.name}</span>
+        </div>
+        <span className="skill-card-summary">{purpose.summary}</span>
+      </div>
+      <div className="skill-list-cell skill-list-before" role="cell">
+        <span className="skill-list-cell-label">Before</span>
+        <span className="skill-list-text">{purpose.before}</span>
+      </div>
+      <div className="skill-list-cell skill-list-after" role="cell">
+        <span className="skill-list-cell-label">After</span>
+        <span className="skill-list-text">{purpose.after}</span>
+      </div>
+    </>
+  );
+});
+
 export function SkillGrid({
   filtered,
   sharedCategoryGroups,
@@ -58,7 +82,6 @@ export function SkillGrid({
       const id = getSkillId(skill);
       const isSelected = selectedIds.has(id);
       const isDetailActive = activeDetailId === id;
-      const purpose = buildSkillPurposeComparison(skill);
 
       return (
         <div
@@ -74,22 +97,14 @@ export function SkillGrid({
           onMouseDown={(e) => onCardMouseDown(e, skill)}
           onContextMenu={(e) => onCardContextMenu(e, skill)}
           role="row"
+          tabIndex={0}
+          onKeyDown={(event) => {
+            if (event.key !== "Enter" && event.key !== " ") return;
+            event.preventDefault();
+            if (!event.repeat) event.currentTarget.click();
+          }}
         >
-          <div className="skill-list-cell skill-list-skill" role="cell">
-            <span className="skill-list-cell-label">Skill</span>
-            <div className="skill-card-header">
-              <span className="skill-card-name">{skill.name}</span>
-            </div>
-            <span className="skill-card-summary">{purpose.summary}</span>
-          </div>
-          <div className="skill-list-cell skill-list-before" role="cell">
-            <span className="skill-list-cell-label">Before</span>
-            <span className="skill-list-text">{purpose.before}</span>
-          </div>
-          <div className="skill-list-cell skill-list-after" role="cell">
-            <span className="skill-list-cell-label">After</span>
-            <span className="skill-list-text">{purpose.after}</span>
-          </div>
+          <SkillCells skill={skill} />
         </div>
       );
     });
@@ -137,6 +152,7 @@ export function SkillGrid({
                   className={`shared-category-header ${
                     dragOverTarget === targetKey ? "drag-over" : ""
                   }`}
+                  aria-expanded={!collapsed}
                   data-drop-target={`shared-category:${group.slug}`}
                   onClick={() => onToggleSharedCategory(group.slug)}
                   onDragEnter={(e) => onSharedCategoryDragOver(e, group.slug)}

@@ -99,32 +99,19 @@ const slugify = (value: string) => {
   return slug || "content";
 };
 
-const getUniqueSectionId = (title: string, usedIds: Set<string>) => {
-  const base = `section-${slugify(title)}`;
-  let id = base;
-  let index = 2;
-
-  while (usedIds.has(id)) {
-    id = `${base}-${index}`;
-    index += 1;
-  }
-
-  usedIds.add(id);
-  return id;
-};
-
-const getUniqueNodeId = (baseId: string, usedIds: Set<string>) => {
-  let id = baseId;
-  let index = 2;
-
-  while (usedIds.has(id)) {
-    id = `${baseId}-${index}`;
-    index += 1;
-  }
-
-  usedIds.add(id);
-  return id;
-};
+function createIdAllocator() {
+  // Distinct Unicode headings may normalize to the same slug. Keep the
+  // first free suffix per base while respecting explicit suffixes in titles.
+  const nextSuffix = new Map<string, number>();
+  return (base: string): string => {
+    let id = base;
+    let suffix = nextSuffix.get(base) ?? 2;
+    while (nextSuffix.has(id)) id = `${base}-${suffix++}`;
+    nextSuffix.set(base, suffix);
+    if (id !== base) nextSuffix.set(id, 2);
+    return id;
+  };
+}
 
 export const stripSkillFrontmatter = (raw: string) => {
   const normalized = raw.replace(/\r\n/g, "\n");
@@ -189,7 +176,7 @@ const normalizeSpecialBlockTitle = (value: string) =>
 export const extractSkillFlowSections = (raw: string): SkillFlowSection[] => {
   const body = stripSkillFrontmatter(raw);
   const lines = body.split("\n");
-  const usedIds = new Set<string>();
+  const allocateId = createIdAllocator();
   const sections: SkillFlowSection[] = [];
   let currentTitle: string | null = null;
   let currentBody: string[] = [];
@@ -206,7 +193,7 @@ export const extractSkillFlowSections = (raw: string): SkillFlowSection[] => {
     }
 
     sections.push({
-      id: getUniqueSectionId(currentTitle, usedIds),
+      id: allocateId(`section-${slugify(currentTitle)}`),
       title: currentTitle,
       kind: classifySection(currentTitle, sectionBody),
       body: sectionBody,
@@ -238,7 +225,7 @@ export const extractSkillFlowSections = (raw: string): SkillFlowSection[] => {
         if (sectionBody) {
           const title = normalizeSpecialBlockTitle(tag);
           sections.push({
-            id: getUniqueSectionId(title, usedIds),
+            id: allocateId(`section-${slugify(title)}`),
             title,
             kind: classifySection(title, sectionBody),
             body: sectionBody,
@@ -351,14 +338,13 @@ const normalizeSkillFiles = (skillFiles: string[]): SkillFlowFile[] =>
 
 const getFileSourceNodeId = (
   file: SkillFlowFile,
-  sections: SkillFlowSection[],
+  sections: Pick<SkillFlowSection, "id" | "body">[],
 ) => {
   const relativePath = file.relativePath.toLowerCase();
   const label = file.label.toLowerCase();
-  const matchingSection = sections.find((section) => {
-    const body = section.body.toLowerCase();
-    return body.includes(relativePath) || body.includes(label);
-  });
+  const matchingSection = sections.find(({ body }) =>
+    body.includes(label) || body.includes(relativePath),
+  );
 
   return matchingSection?.id ?? sections[0]?.id ?? "skill-overview";
 };
@@ -394,17 +380,27 @@ export const buildSkillFlowGraph = ({
       y: NODE_Y,
     },
   }));
-  const usedIds = new Set(mainNodes.map((node) => node.id));
+  const allocateFileId = createIdAllocator();
+  const searchSections = sections.map(({ id, body }) => ({ id, body: body.toLowerCase() }));
+  const fileEdges: SkillFlowEdge[] = [];
   const mainNodeById = new Map(mainNodes.map((node) => [node.id, node]));
   const branchCountsBySource = new Map<string, number>();
   const fileNodes = normalizeSkillFiles(skillFiles).map((file) => {
-    const sourceId = getFileSourceNodeId(file, sections);
+    const sourceId = getFileSourceNodeId(file, searchSections);
+    const id = allocateFileId(`file-${slugify(file.relativePath)}`);
+    fileEdges.push({
+      id: `${sourceId}-${id}`,
+      source: sourceId,
+      target: id,
+      sourceHandle: SKILL_FLOW_BRANCH_SOURCE_HANDLE,
+      targetHandle: SKILL_FLOW_BRANCH_TARGET_HANDLE,
+    });
     const sourceNode = mainNodeById.get(sourceId) ?? mainNodes[0];
     const branchIndex = branchCountsBySource.get(sourceId) ?? 0;
     branchCountsBySource.set(sourceId, branchIndex + 1);
 
     return {
-      id: getUniqueNodeId(`file-${slugify(file.relativePath)}`, usedIds),
+      id,
       title: file.label,
       subtitle: file.relativePath,
       kind: "file" as const,
@@ -417,13 +413,6 @@ export const buildSkillFlowGraph = ({
     };
   });
   const nodes = [...mainNodes, ...fileNodes];
-  const fileEdges = fileNodes.map((node) => ({
-    id: `${getFileSourceNodeId(node.file, sections)}-${node.id}`,
-    source: getFileSourceNodeId(node.file, sections),
-    target: node.id,
-    sourceHandle: SKILL_FLOW_BRANCH_SOURCE_HANDLE,
-    targetHandle: SKILL_FLOW_BRANCH_TARGET_HANDLE,
-  }));
 
   return {
     nodes,

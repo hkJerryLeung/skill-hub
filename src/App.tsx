@@ -312,6 +312,7 @@ function App() {
 
   const openDetail = async (skill: SkillInfo) => {
     const requestId = ++detailRequestIdRef.current;
+    cardRefs.current.get(getSkillId(skill))?.focus({ preventScroll: true });
     selectedSkillRef.current = skill;
     setSelected(skill);
     setSkillContent("");
@@ -1918,7 +1919,7 @@ function App() {
         )}
       </main>
 
-      {localBrowserOpen && (
+      {localBrowserOpen && selected && (
         <SkillFlowView
           selected={selected}
           contentLoading={contentLoading}

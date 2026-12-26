@@ -92,6 +92,25 @@ describe("extractSkillFlowSections", () => {
 });
 
 describe("buildSkillFlowGraph", () => {
+  it("keeps stable IDs for repeated headings and links files to the first matching section", () => {
+    const graph = buildSkillFlowGraph({
+      skill: baseSkill,
+      skillContent: [
+        "# Content", "Start",
+        "# Content 2", "Read EXAMPLE.MD",
+        "# 說明", "Read refs/example.md",
+        "# 說明", "Finish",
+      ].join("\n"),
+      skillFiles: ["refs/example.md", "手冊.md", "相片.md", "md-2", "中文.md"],
+    });
+    expect(graph.nodes.map((node) => node.id)).toEqual([
+      "section-content", "section-content-2", "section-content-3", "section-content-4",
+      "file-refs-example-md", "file-md", "file-md-2", "file-md-2-2", "file-md-3",
+    ]);
+    expect(graph.edges.find((edge) => edge.target === "file-refs-example-md")?.source)
+      .toBe("section-content-2");
+  });
+
   it("creates a readable node sequence from skill metadata and content", () => {
     const graph = buildSkillFlowGraph({
       skill: baseSkill,

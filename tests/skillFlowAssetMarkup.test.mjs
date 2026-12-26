@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
 const skillFlowSource = readFileSync(
-  new URL("../src/components/SkillFlow/SkillFlowView.tsx", import.meta.url),
+  new URL("../src/components/SkillFlow/SkillFlowCanvas.tsx", import.meta.url),
   "utf8",
 );
 const skillFlowStyles = readFileSync(
