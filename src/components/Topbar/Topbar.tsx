@@ -46,6 +46,7 @@ export function Topbar({
 }: TopbarProps) {
   const [categoryFilterOpen, setCategoryFilterOpen] = useState(false);
   const categoryFilterRef = useRef<HTMLDivElement | null>(null);
+  const categoryButton = useRef<HTMLButtonElement | null>(null);
   const showTypeFilters = filter !== "Shared Library";
   const title = filter === "all" ? "All Skills" : filter;
 
@@ -65,9 +66,16 @@ export function Topbar({
       setCategoryFilterOpen(false);
     };
 
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      setCategoryFilterOpen(false);
+      categoryButton.current?.focus();
+    };
     window.addEventListener("pointerdown", handlePointerDown);
+    window.addEventListener("keydown", handleEscape);
     return () => {
       window.removeEventListener("pointerdown", handlePointerDown);
+      window.removeEventListener("keydown", handleEscape);
     };
   }, [categoryFilterOpen]);
 
@@ -97,6 +105,7 @@ export function Topbar({
           </span>
           <input
             type="text"
+            aria-label="Search skills"
             placeholder="Search skills..."
             value={search}
             onChange={(event) => setSearch(event.target.value)}
@@ -135,8 +144,11 @@ export function Topbar({
           {filter === "Shared Library" && (
             <div ref={categoryFilterRef} className={`category-filter ${categoryFilterOpen ? "open" : ""}`}>
               <button
+                ref={categoryButton}
                 type="button"
                 className="category-filter-trigger"
+                aria-expanded={categoryFilterOpen}
+                aria-controls={categoryFilterOpen ? "category-options" : undefined}
                 onClick={() => setCategoryFilterOpen((current) => !current)}
               >
                 {selectedSharedCategories.size > 0
@@ -144,7 +156,7 @@ export function Topbar({
                   : "Category Filter"}
               </button>
               {categoryFilterOpen && (
-                <div className="category-filter-menu">
+                <div className="category-filter-menu" id="category-options" role="group" aria-label="Categories">
                   <div className="category-filter-menu-header">
                     <span className="category-filter-menu-title">Categories</span>
                     <button

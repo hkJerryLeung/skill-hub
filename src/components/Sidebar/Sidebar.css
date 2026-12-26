@@ -12,6 +12,8 @@
 .sidebar-body {
   display: flex;
   flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .sidebar-header {
@@ -24,7 +26,7 @@
   font-size: var(--font-xl);
   font-weight: 300;
   letter-spacing: 0.04em;
-  color: rgba(255, 255, 255, 0.92);
+  color: var(--text-primary);
 }
 
 .logo-dot {
@@ -101,7 +103,7 @@
 
 .sidebar-item.active .badge {
   background: var(--bg-darkest);
-  color: var(--accent-primary);
+  color: var(--text-primary);
 }
 
 .sidebar-item.drag-over {
@@ -129,10 +131,33 @@
 }
 
 .sidebar-footer {
+  flex-shrink: 0;
   padding: 0 var(--sp-3);
   margin-top: auto;
 }
 
 .sidebar-settings {
   margin-top: var(--sp-3);
+}
+
+@media (max-height: 590px) {
+  .sidebar {
+    padding-block: var(--sp-2);
+  }
+
+  .sidebar-header {
+    padding-block: var(--sp-1) var(--sp-2);
+  }
+
+  .sidebar-item {
+    padding-block: 7px;
+  }
+
+  .sidebar-separator {
+    margin-block: var(--sp-1) var(--sp-2);
+  }
+
+  .sidebar-settings {
+    margin-top: var(--sp-1);
+  }
 }

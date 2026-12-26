@@ -109,8 +109,10 @@ export function Sidebar({
         <div className="sidebar-section">
           <div className="sidebar-label">Agents</div>
           {AGENTS.map((a) => (
-            <div
+            <button
               key={a.key}
+              type="button"
+              aria-current={activeItem === a.key ? "page" : undefined}
               data-agent-key={a.key}
               className={`sidebar-item ${activeItem === a.key ? "active" : ""} ${
                 dragOverTarget === a.key ? "drag-over" : ""
@@ -126,7 +128,7 @@ export function Sidebar({
               </span>
               {a.label}
               <span className="badge">{countByAgent(a.key)}</span>
-            </div>
+            </button>
           ))}
         </div>
 
@@ -137,6 +139,7 @@ export function Sidebar({
             <button
               key={item.key}
               type="button"
+              aria-current={activeItem === item.key ? "page" : undefined}
               className={`sidebar-item ${activeItem === item.key ? "active" : ""}`}
               onClick={() => onOpenDiscover(item.key)}
               onContextMenu={(event) => onDiscoverContextMenu(event, item.key)}
@@ -154,6 +157,7 @@ export function Sidebar({
         <button
           type="button"
           className={`sidebar-item sidebar-settings ${activeItem === "settings" ? "active" : ""}`}
+          aria-current={activeItem === "settings" ? "page" : undefined}
           onClick={onOpenSettings}
           onContextMenu={onSettingsContextMenu}
         >

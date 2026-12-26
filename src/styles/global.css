@@ -18,7 +18,7 @@
   /* Text */
   --text-primary: #e8e8ec;
   --text-secondary: #98989e;
-  --text-muted: #606068;
+  --text-muted: #9999a2;
   --text-disabled: #404048;
 
   /* Accents */
@@ -85,8 +85,12 @@
 
   --text-primary: #1c1713;
   --text-secondary: #5e5247;
-  --text-muted: #8c7f74;
+  --text-muted: #6d6056;
   --text-disabled: #b5a89b;
+  --accent-danger: #a02a1f;
+  --accent-success: #00634f;
+  --accent-warning: #735509;
+  --accent-secondary: #ad1422;
 
   --shadow-sm: 0 1px 3px rgba(28, 23, 19, 0.08);
   --shadow-md: 0 10px 24px rgba(28, 23, 19, 0.08);
@@ -135,6 +139,11 @@ body {
 /* Toast container base */
 .toast {
   position: fixed;
+  max-width: min(460px, calc(100vw - 48px));
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  user-select: text;
   bottom: var(--sp-6);
   right: var(--sp-6);
   padding: var(--sp-3) var(--sp-5);
@@ -147,13 +156,13 @@ body {
 }
 
 .toast.success {
-  background: rgba(0, 184, 148, 0.15); /* var(--accent-success) with opacity */
+  background: var(--bg-panel);
   border: 1px solid var(--accent-success);
   color: var(--accent-success);
 }
 
 .toast.error {
-  background: rgba(225, 112, 85, 0.15); /* var(--accent-danger) with opacity */
+  background: var(--bg-panel);
   border: 1px solid var(--accent-danger);
   color: var(--accent-danger);
 }
