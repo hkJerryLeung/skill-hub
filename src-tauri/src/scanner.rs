@@ -587,7 +587,7 @@ fn require_unmanaged(path: &Path) -> Result<(), String> {
 
 fn scanner_artifact(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|v| v.to_str()) else {
-        return false;
+        return true;
     };
     let reserved = |suffix: &str| {
         name.ends_with(suffix)
@@ -597,8 +597,20 @@ fn scanner_artifact(path: &Path) -> bool {
                     && number.bytes().all(|b| b.is_ascii_digit())
             })
     };
-    reserved(".skill-gate-local-backup")
-        || (name.starts_with('.') && reserved(".skill-gate-migrate"))
+    name.starts_with('.') || reserved(".skill-gate-local-backup")
+}
+
+fn has_instructions(path: &Path) -> bool {
+    fs::symlink_metadata(path.join("SKILL.md")).is_ok_and(|entry| entry.is_file())
+}
+
+fn require_current_skill(path: &Path) -> Result<(), String> {
+    if scanner_artifact(path) || !has_instructions(path) {
+        return Err(
+            "This folder no longer contains a regular SKILL.md. Refresh the library.".into(),
+        );
+    }
+    Ok(())
 }
 
 fn external_sources_by_name<'a>(
@@ -805,7 +817,7 @@ fn scan_flat(config: &AgentConfig, cache: &mut MetadataCache) -> Vec<SkillInfo> 
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if scanner_artifact(&path) || !path.is_dir() {
+        if scanner_artifact(&path) || !has_instructions(&path) {
             continue;
         }
         let name = path
@@ -850,7 +862,7 @@ fn scan_recursive(config: &AgentConfig, cache: &mut MetadataCache) -> Vec<SkillI
         let is_symlink = entry.file_type().map(|ft| ft.is_symlink()).unwrap_or(false);
 
         // Check if this is a skill (has SKILL.md) or a category folder
-        if path.join("SKILL.md").exists() {
+        if has_instructions(&path) {
             // Direct skill at root level (no category)
             skills.push(build_skill_info(
                 cache,
@@ -860,16 +872,14 @@ fn scan_recursive(config: &AgentConfig, cache: &mut MetadataCache) -> Vec<SkillI
                 is_symlink,
                 None,
             ));
-        } else {
-            // Treat as category folder — scan one level deeper
+        } else if !is_symlink {
+            // Only a real directory can be a category. Following an
+            // external collection would treat its contents as local skills.
             let category_name = dir_name;
             if let Ok(sub_entries) = fs::read_dir(&path) {
                 for sub_entry in sub_entries.flatten() {
                     let sub_path = sub_entry.path();
-                    if scanner_artifact(&sub_path) || !sub_path.is_dir() {
-                        continue;
-                    }
-                    if !sub_path.join("SKILL.md").exists() {
+                    if scanner_artifact(&sub_path) || !has_instructions(&sub_path) {
                         continue;
                     }
                     let sub_name = sub_path
@@ -1169,12 +1179,7 @@ fn sync_to_configured_agents(
             shared_skill_path.display()
         )
     })?;
-    if !shared_canonical.is_dir() {
-        return Err(format!(
-            "Unavailable shared skill: {}",
-            shared_skill_path.display()
-        ));
-    }
+    require_current_skill(shared_skill_path)?;
     let mut summary = SharedSyncSummary::default();
     let root = configs
         .iter()
@@ -1206,12 +1211,21 @@ fn sync_to_configured_agents(
                 summary.already_linked += 1;
                 continue;
             }
-            // A legacy import may have failed (for instance, an offline
-            // nested link). Leave its working external registration alone.
-            if managed_registration(&dest, &target_path)
-                || (target_path.is_dir()
-                    && !is_path_in_shared_library(&target_path, &root.skills_path))
-            {
+            // A category move can leave an old link to this Shared
+            // Library. A broken link elsewhere may point to an offline
+            // volume. Leave it and unrelated entries in place.
+            let known_shared = if target_path == dest {
+                fs::read_link(&dest).is_ok_and(|old| {
+                    old.starts_with(&root.skills_path)
+                        && !old
+                            .components()
+                            .any(|c| c == std::path::Component::ParentDir)
+                })
+            } else {
+                is_path_in_shared_library(&target_path, &root.skills_path)
+                    && has_instructions(&target_path)
+            };
+            if managed_registration(&dest, &target_path) || !known_shared {
                 summary.skipped_conflicts.push(target.name.to_string());
                 continue;
             }
@@ -1223,6 +1237,10 @@ fn sync_to_configured_agents(
         }
 
         if dest.exists() {
+            if !has_instructions(&dest) {
+                summary.skipped_conflicts.push(target.name.to_string());
+                continue;
+            }
             match local_conflict_strategy {
                 LocalConflictStrategy::Skip => {
                     summary.skipped_conflicts.push(target.name.to_string());
@@ -1469,6 +1487,7 @@ pub fn install_skill(source_path: &str, target_agent: &str) -> Result<String, St
     let source = Path::new(source_path);
     require_unmanaged(source)?;
     require_unmanaged(&target.skills_path)?;
+    require_current_skill(source)?;
     let skill_name = source
         .file_name()
         .ok_or("Invalid source path")?
@@ -1573,6 +1592,7 @@ fn move_shared_skill_to_category_with_assignment(
     let shared_root = get_shared_library_root()?;
     let current_path = Path::new(skill_path);
     require_unmanaged(current_path)?;
+    require_current_skill(current_path)?;
     let canonical_current_path = fs::canonicalize(current_path).map_err(|error| {
         format!(
             "Failed to resolve shared skill '{}': {}",
@@ -1643,6 +1663,7 @@ pub fn install_skill_to_shared_category(
 
     let source = Path::new(source_path);
     require_unmanaged(source)?;
+    require_current_skill(source)?;
     let skill_name = source
         .file_name()
         .ok_or("Invalid source path")?
@@ -1721,7 +1742,10 @@ pub fn auto_categorize_shared_skills(
             continue;
         }
 
-        if managed_location(&skill_dir) || editable_metadata(&skill_dir).is_err() {
+        if managed_location(&skill_dir)
+            || require_current_skill(&skill_dir).is_err()
+            || editable_metadata(&skill_dir).is_err()
+        {
             failed += 1;
             continue;
         }
@@ -2131,6 +2155,7 @@ pub fn move_skill_to_bin(skill_path: &str) -> Result<String, String> {
     }
 
     require_unmanaged(path)?;
+    require_current_skill(path)?;
     let skill_name = path
         .file_name()
         .unwrap_or_default()
@@ -2208,6 +2233,7 @@ pub fn uninstall_skill(skill_path: &str) -> Result<String, String> {
     }
 
     require_unmanaged(path)?;
+    require_current_skill(path)?;
     let skill_name = path
         .file_name()
         .unwrap_or_default()
@@ -2265,6 +2291,8 @@ pub fn batch_migrate_skills(
         let source_path = Path::new(&skill.path);
         let result = if !source_path.exists() && !source_path.is_symlink() {
             Err("Skill not found".to_string())
+        } else if let Err(error) = require_current_skill(source_path) {
+            Err(error)
         } else if skill.agent == BIN_AGENT_NAME {
             if target_agent == "Shared Library" {
                 restore_bin_skill_to_shared_library(&skill.path)
@@ -4058,6 +4086,101 @@ mod tests {
                 1
             );
             assert!(!agent.join("private-item").exists());
+        });
+    }
+
+    #[test]
+    fn inventory_skips_unrelated_folders_hidden_categories_and_external_collections() {
+        with_temp_home(|home| {
+            let external = home.join("unrelated");
+            fs::create_dir_all(&external).unwrap();
+            fs::write(external.join("notes.txt"), "work").unwrap();
+            create_skill(&external.join("example"));
+            let folders = [
+                ".claude/skills",
+                ".gemini/antigravity/skills",
+                ".cursor/skills",
+                ".codex/skills",
+                "SharedSkills",
+            ];
+            for folder in folders {
+                let dir = home.join(folder);
+                fs::create_dir_all(dir.join("personal")).unwrap();
+                fs::write(dir.join("personal/notes.txt"), "keep").unwrap();
+                create_skill(&dir.join(".hidden"));
+                create_skill(&dir.join(".system/vendor"));
+                symlink_dir(&external, &dir.join("other-project"));
+            }
+            let bin = get_bin_root().unwrap();
+            fs::create_dir_all(bin.join("misc")).unwrap();
+            fs::write(bin.join("misc/notes.txt"), "keep").unwrap();
+            for _ in 0..2 {
+                let rows = scan_all_skills().unwrap();
+                assert!(rows.is_empty(), "unrelated entries: {}", rows.len());
+                for folder in folders {
+                    assert_eq!(
+                        fs::read_link(home.join(folder).join("other-project")).unwrap(),
+                        external
+                    );
+                    assert_eq!(fs::read_dir(home.join(folder)).unwrap().count(), 4);
+                }
+                assert_eq!(
+                    fs::read_to_string(bin.join("misc/notes.txt")).unwrap(),
+                    "keep"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn inventory_avoids_replacing_unrelated_entries_with_matching_shared_names() {
+        with_temp_home(|home| {
+            let agent = home.join(".claude/skills");
+            fs::create_dir_all(agent.join("folder")).unwrap();
+            fs::write(agent.join("folder/work.txt"), "keep").unwrap();
+            fs::write(agent.join("plain"), "keep").unwrap();
+            let other = home.join("not-a-skill");
+            fs::create_dir_all(&other).unwrap();
+            symlink_dir(&other, &agent.join("linked"));
+            let missing = home.join("offline-other");
+            symlink_dir(&missing, &agent.join("offline"));
+            for name in ["folder", "plain", "linked", "offline"] {
+                create_skill(&home.join("SharedSkills").join(name));
+            }
+            let _ = scan_all_skills().unwrap();
+            reconcile_shared_library_targets().unwrap();
+            assert_eq!(
+                fs::read_to_string(agent.join("folder/work.txt")).unwrap(),
+                "keep"
+            );
+            assert_eq!(fs::read_to_string(agent.join("plain")).unwrap(), "keep");
+            assert_eq!(fs::read_link(agent.join("linked")).unwrap(), other);
+            assert_eq!(fs::read_link(agent.join("offline")).unwrap(), missing);
+            assert_eq!(fs::read_dir(agent).unwrap().count(), 4);
+            assert!(home.join(".codex/skills/folder").is_symlink());
+        });
+    }
+
+    #[test]
+    fn inventory_rechecks_instructions_before_acting_on_a_stale_row() {
+        with_temp_home(|home| {
+            let path = home.join(".claude/skills/tool");
+            create_skill(&path);
+            let stale = scan_all_skills().unwrap();
+            assert_eq!(stale.len(), 1);
+            fs::rename(path.join("SKILL.md"), path.join("working-draft.md")).unwrap();
+            let name = path.to_str().unwrap();
+            assert!(move_skill_to_bin(name).is_err());
+            assert!(uninstall_skill(name).is_err());
+            assert!(install_skill(name, "Shared Library").is_err());
+            assert!(install_skill_to_shared_category(name, "creative-media").is_err());
+            assert_eq!(
+                batch_migrate_skills(stale, "Codex").unwrap().failures.len(),
+                1
+            );
+            assert!(path.join("working-draft.md").is_file());
+            assert!(!path.is_symlink());
+            assert!(!home.join("SharedSkills").exists());
         });
     }
 
