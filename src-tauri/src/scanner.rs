@@ -477,6 +477,34 @@ fn directories_match(left: &Path, right: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+// Magpie owns these registrations. A refresh must not copy them into a local
+// folder, claim them as shared sources or replace an offline managed link.
+fn magpie_library_path(path: &Path) -> bool {
+    path.ancestors()
+        .any(|root| root.ends_with("magpie/library/skills"))
+}
+
+fn managed_registration(link: &Path, canonical: &Path) -> bool {
+    magpie_library_path(canonical)
+        || fs::read_link(link).is_ok_and(|target| magpie_library_path(&target))
+}
+
+fn scanner_artifact(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|v| v.to_str()) else {
+        return false;
+    };
+    let reserved = |suffix: &str| {
+        name.ends_with(suffix)
+            || name.rsplit_once('-').is_some_and(|(prefix, number)| {
+                prefix.ends_with(suffix)
+                    && !number.is_empty()
+                    && number.bytes().all(|b| b.is_ascii_digit())
+            })
+    };
+    reserved(".skill-gate-local-backup")
+        || (name.starts_with('.') && reserved(".skill-gate-migrate"))
+}
+
 fn external_sources_by_name<'a>(
     skills: &'a [SkillInfo],
     shared_root: &Path,
@@ -488,7 +516,10 @@ fn external_sources_by_name<'a>(
         .filter(|s| s.is_symlink && s.agent != "Shared Library" && s.agent != BIN_AGENT_NAME)
     {
         let canonical = Path::new(&skill.canonical_path);
-        if !canonical.starts_with(&shared) && canonical.is_dir() {
+        if !canonical.starts_with(&shared)
+            && !managed_registration(Path::new(&skill.path), canonical)
+            && canonical.is_dir()
+        {
             sources
                 .entry(&skill.name)
                 .or_default()
@@ -531,7 +562,9 @@ fn repair_shared_library_sources_from_agent_symlinks(
         }
         let external_source = candidates.iter().next().expect("one source");
         let shared_skill_path = Path::new(&shared_skill.path);
-        if shared_skill_path.is_symlink() || !directories_match(shared_skill_path, external_source)?
+        if magpie_library_path(Path::new(&shared_skill.canonical_path))
+            || shared_skill_path.is_symlink()
+            || !directories_match(shared_skill_path, external_source)?
         {
             continue;
         }
@@ -555,7 +588,8 @@ fn migrate_legacy_symlink_to_local_copy(
         Err(_) => return Ok(false),
     };
 
-    if is_path_in_shared_library(&canonical_target, shared_root)
+    if managed_registration(link_path, &canonical_target)
+        || is_path_in_shared_library(&canonical_target, shared_root)
         || shared_targets.contains(&canonical_target)
         || !canonical_target.is_dir()
     {
@@ -683,7 +717,7 @@ fn scan_flat(config: &AgentConfig, cache: &mut MetadataCache) -> Vec<SkillInfo> 
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_dir() {
+        if scanner_artifact(&path) || !path.is_dir() {
             continue;
         }
         let name = path
@@ -717,7 +751,7 @@ fn scan_recursive(config: &AgentConfig, cache: &mut MetadataCache) -> Vec<SkillI
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_dir() {
+        if scanner_artifact(&path) || !path.is_dir() {
             continue;
         }
         let dir_name = path
@@ -744,7 +778,7 @@ fn scan_recursive(config: &AgentConfig, cache: &mut MetadataCache) -> Vec<SkillI
             if let Ok(sub_entries) = fs::read_dir(&path) {
                 for sub_entry in sub_entries.flatten() {
                     let sub_path = sub_entry.path();
-                    if !sub_path.is_dir() {
+                    if scanner_artifact(&sub_path) || !sub_path.is_dir() {
                         continue;
                     }
                     if !sub_path.join("SKILL.md").exists() {
@@ -838,6 +872,11 @@ pub fn scan_all_skills() -> Vec<SkillInfo> {
         return skills;
     };
     let root = &shared.skills_path;
+    if magpie_library_path(root)
+        || fs::canonicalize(root).is_ok_and(|path| magpie_library_path(&path))
+    {
+        return skills;
+    }
     match repair_shared_library_sources_from_agent_symlinks(&skills, root) {
         Ok(0) => {}
         Ok(_) => skills = scan_configured_skills(&configs),
@@ -1076,6 +1115,10 @@ fn sync_to_configured_agents(
     let shared_canonical =
         fs::canonicalize(shared_skill_path).unwrap_or_else(|_| shared_skill_path.to_path_buf());
     let mut summary = SharedSyncSummary::default();
+    if magpie_library_path(&shared_canonical) || magpie_library_path(shared_skill_path) {
+        summary.skipped_conflicts.push("Magpie Library".to_string());
+        return Ok(summary);
+    }
 
     for target in configs
         .iter()
@@ -1083,17 +1126,23 @@ fn sync_to_configured_agents(
         .filter(|config| only_target.is_none_or(|name| config.name == name))
     {
         let dest = target.skills_path.join(skill_name);
+        if target.skills_path.is_symlink()
+            && fs::canonicalize(&target.skills_path).is_ok_and(|path| magpie_library_path(&path))
+        {
+            summary.skipped_conflicts.push(target.name.to_string());
+            continue;
+        }
 
         if dest.is_symlink() {
-            let is_shared_link = fs::canonicalize(&dest)
-                .map(|path| path == shared_canonical)
-                .unwrap_or(false);
-
-            if is_shared_link {
+            let target_path = fs::canonicalize(&dest).unwrap_or_else(|_| dest.clone());
+            if target_path == shared_canonical {
                 summary.already_linked += 1;
                 continue;
             }
-
+            if managed_registration(&dest, &target_path) {
+                summary.skipped_conflicts.push(target.name.to_string());
+                continue;
+            }
             fs::remove_file(&dest).map_err(|e| {
                 format!("Failed to remove stale symlink '{}': {}", dest.display(), e)
             })?;
@@ -3115,6 +3164,108 @@ mod tests {
                 !claude_skill.is_symlink,
                 "scanner should report migrated legacy skill as local"
             );
+        });
+    }
+
+    #[test]
+    fn scanning_keeps_magpie_links_even_when_a_shared_copy_matches() {
+        with_temp_home(|home| {
+            let agent = home.join(".codex/skills");
+            let library = home.join(".config/magpie/library/skills");
+            fs::create_dir_all(&agent).unwrap();
+            for name in ["external-only", "same", "different"] {
+                let managed = library.join(name);
+                create_skill(&managed);
+                symlink_dir(&managed, &agent.join(name));
+                if name != "external-only" {
+                    let shared = home.join("SharedSkills").join(name);
+                    create_skill(&shared);
+                    if name == "different" {
+                        fs::write(shared.join("SKILL.md"), "local edition").unwrap();
+                    }
+                }
+            }
+            for _ in 0..2 {
+                let rows = scan_all_skills();
+                assert_eq!(
+                    rows.iter()
+                        .filter(|row| row.agent == "Codex" && row.is_symlink)
+                        .count(),
+                    3
+                );
+                for name in ["external-only", "same", "different"] {
+                    assert_eq!(fs::read_link(agent.join(name)).unwrap(), library.join(name));
+                }
+                assert!(!home.join("SharedSkills/same").is_symlink());
+                assert!(!home.join(".claude/skills/external-only").exists());
+                assert_eq!(
+                    fs::read_to_string(home.join("SharedSkills/different/SKILL.md")).unwrap(),
+                    "local edition"
+                );
+            }
+            reconcile_shared_library_targets().unwrap();
+            assert_eq!(
+                fs::read_link(agent.join("different")).unwrap(),
+                library.join("different")
+            );
+        });
+    }
+
+    #[test]
+    fn scanning_keeps_dangling_managed_links_and_never_mirrors_a_managed_root() {
+        with_temp_home(|home| {
+            let library = home.join(".config/magpie/library/skills");
+            let agent = home.join(".claude/skills");
+            fs::create_dir_all(&agent).unwrap();
+            symlink_dir(&library.join("offline"), &agent.join("offline"));
+            create_skill(&home.join("SharedSkills/offline"));
+            let _ = scan_all_skills();
+            assert_eq!(
+                fs::read_link(agent.join("offline")).unwrap(),
+                library.join("offline")
+            );
+            create_skill(&library.join("private-item"));
+            settings::save_settings(&AppSettings {
+                shared_library_path: library.to_string_lossy().to_string(),
+                ..AppSettings::default()
+            })
+            .unwrap();
+            let rows = scan_all_skills();
+            assert_eq!(
+                rows.iter().filter(|row| row.name == "private-item").count(),
+                1
+            );
+            assert!(!agent.join("private-item").exists());
+        });
+    }
+
+    #[test]
+    fn scanner_keeps_internal_backups_out_of_active_results() {
+        with_temp_home(|home| {
+            let source = home.join("SharedSkills/example");
+            create_skill(&source);
+            for path in [".codex/skills", ".claude/skills"] {
+                let dir = home.join(path);
+                create_skill(&dir.join("example"));
+                create_skill(&dir.join("example.skill-gate-local-backup-custom"));
+                create_skill(&dir.join(".example.skill-gate-migrate-3"));
+            }
+            let skills = scan_all_skills();
+            assert_eq!(skills.iter().filter(|row| row.name == "example").count(), 5);
+            assert_eq!(
+                skills
+                    .iter()
+                    .filter(|row| row.name.ends_with("-custom"))
+                    .count(),
+                2
+            );
+            assert_eq!(skills.len(), 7);
+            assert!(home
+                .join(".codex/skills/example.skill-gate-local-backup-0/SKILL.md")
+                .is_file());
+            assert!(home
+                .join(".claude/skills/.example.skill-gate-migrate-3/SKILL.md")
+                .is_file());
         });
     }
 
