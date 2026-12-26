@@ -1,3 +1,4 @@
+mod archive;
 mod categorizer;
 mod detached;
 pub mod local_scout;

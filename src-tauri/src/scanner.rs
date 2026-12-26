@@ -299,18 +299,19 @@ fn collect_block_scalar(
 
 fn parse_skill_frontmatter(content: &str) -> SkillFrontmatter {
     let mut metadata = SkillFrontmatter::default();
-    let lines: Vec<&str> = content.lines().collect();
-
-    if lines.first().map(|line| line.trim()) != Some("---") {
+    let mut document = content.trim_start_matches('\u{feff}').lines();
+    if document.next().map(str::trim) != Some("---") {
         return metadata;
     }
-
-    let mut index = 1;
+    let lines: Vec<&str> = document
+        .take_while(|line| line.trim_end() != "---")
+        .collect();
+    let mut index = 0;
     while index < lines.len() {
         let line = lines[index];
-        let trimmed = line.trim();
-        if trimmed == "---" {
-            break;
+        if line.starts_with(char::is_whitespace) {
+            index += 1;
+            continue;
         }
 
         let Some((key, raw_value)) = line.split_once(':') else {
@@ -359,7 +360,7 @@ fn parse_skill_frontmatter(content: &str) -> SkillFrontmatter {
 fn fallback_description(content: &str) -> Option<String> {
     let mut in_frontmatter = false;
 
-    for line in content.lines() {
+    for line in content.trim_start_matches('\u{feff}').lines() {
         let trimmed = line.trim();
         if trimmed == "---" {
             in_frontmatter = !in_frontmatter;
@@ -4012,6 +4013,15 @@ mod tests {
                 .join(".claude/skills/.example.skill-gate-migrate-3/SKILL.md")
                 .is_file());
         });
+    }
+
+    #[test]
+    fn metadata_prefers_top_level_fields_in_bom_and_crlf_documents() {
+        let content = "\u{feff}---\r\nname: 正本\r\nsource: repo\r\nmetadata:\r\n  name: 別名\r\n  source: old\r\n---\r\nBody\r\n";
+        let parsed = parse_skill_frontmatter(content);
+        assert_eq!(parsed.name.as_deref(), Some("正本"));
+        assert_eq!(parsed.source.as_deref(), Some("repo"));
+        assert_eq!(fallback_description(content).as_deref(), Some("Body"));
     }
 
     #[test]

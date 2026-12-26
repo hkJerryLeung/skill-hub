@@ -1,12 +1,11 @@
+use crate::archive;
 use crate::scanner;
 use crate::settings;
 use rayon::prelude::*;
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
@@ -40,9 +39,8 @@ struct GitHubInstallRequest {
     subdir: Option<String>,
 }
 
-#[derive(Debug, Clone)]
 struct DownloadedRepository {
-    root: PathBuf,
+    repository: archive::Repository,
     branch: String,
 }
 
@@ -81,21 +79,29 @@ pub fn install_skill_from_github(
     market_url: Option<&str>,
 ) -> Result<String, String> {
     let request = parse_github_install_request(github_url)?;
-    let temp_root = temp_dir("github-install");
-
-    let result = (|| -> Result<String, String> {
-        let download = download_and_extract_repository(&request, &temp_root)?;
-        let skill_dir =
-            resolve_skill_directory(&download.root, request.subdir.as_deref(), skill_name)?;
-        let recorded_source = build_recorded_source_url(&request, &download, &skill_dir)?;
-
-        upsert_install_metadata(&skill_dir, &recorded_source, market_source, market_url)?;
-
-        scanner::install_skill(skill_dir.to_string_lossy().as_ref(), target_agent)
-    })();
-
-    let _ = fs::remove_dir_all(&temp_root);
-    result
+    let mut temp = tempfile::Builder::new();
+    temp.prefix("skill-gate-import-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let temp_root = temp
+        .tempdir()
+        .map_err(|err| format!("Cannot start GitHub import: {err}"))?;
+    let download = download_and_extract_repository(&request, temp_root.path())?;
+    let skill_dir = resolve_skill_directory(
+        &download.repository.root,
+        request.subdir.as_deref(),
+        skill_name,
+    )?;
+    download
+        .repository
+        .restore_links(&skill_dir)
+        .map_err(|err| format!("Cannot restore an internal skill link: {err}"))?;
+    let recorded_source = build_recorded_source_url(&request, &download, &skill_dir)?;
+    upsert_install_metadata(&skill_dir, &recorded_source, market_source, market_url)?;
+    scanner::install_skill(skill_dir.to_string_lossy().as_ref(), target_agent)
 }
 
 fn fetch_text(url: &str) -> Result<String, String> {
@@ -229,145 +235,125 @@ fn parse_huggingface_repository_page(html: &str, limit: usize) -> Vec<RemoteMark
     entries
 }
 
+fn github_component(encoded: &str) -> Result<String, String> {
+    let value = percent_encoding::percent_decode_str(encoded)
+        .decode_utf8()
+        .map_err(|_| "GitHub paths must be valid UTF-8")?;
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.contains(['/', '\\', ':'])
+        || value.chars().any(char::is_control)
+    {
+        return Err("Use a GitHub link to a repository or skill folder".to_string());
+    }
+    Ok(value.into_owned())
+}
+
 fn parse_github_install_request(github_url: &str) -> Result<GitHubInstallRequest, String> {
-    let trimmed = github_url.trim().trim_end_matches('/');
-    let without_suffix = trimmed.trim_end_matches(".git");
-    let prefix = "https://github.com/";
-    if !without_suffix.starts_with(prefix) {
-        return Err(String::from(
-            "GitHub URL must start with https://github.com/",
-        ));
+    let path = github_url
+        .trim()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('/')
+        .strip_prefix("https://github.com/")
+        .ok_or("GitHub URL must start with https://github.com/")?;
+    let parts = path
+        .split('/')
+        .map(github_component)
+        .collect::<Result<Vec<_>, _>>()?;
+    let [owner, repo, rest @ ..] = parts.as_slice() else {
+        return Err("GitHub URL must include owner and repository".into());
+    };
+    let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    if [owner.as_str(), repo].iter().any(|part| {
+        part.is_empty()
+            || *part == "."
+            || *part == ".."
+            || !part
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.'))
+    }) {
+        return Err("Invalid GitHub owner or repository".into());
     }
-
-    let path = &without_suffix[prefix.len()..];
-    let segments = path.split('/').collect::<Vec<_>>();
-    if segments.len() < 2 {
-        return Err(String::from("GitHub URL must include owner and repository"));
-    }
-
-    let repo = format!("{}/{}", segments[0], segments[1]);
-    if segments.len() == 2 {
+    let repo = format!("{owner}/{repo}");
+    if rest.is_empty() {
         return Ok(GitHubInstallRequest {
             repo,
             branch: None,
             subdir: None,
         });
     }
-
-    if segments.len() >= 5 && matches!(segments[2], "tree" | "blob") {
+    if let [view, branch, folders @ ..] = rest {
+        let selected = match view.as_str() {
+            "tree" => folders,
+            "blob" if folders.last().is_some_and(|name| name == "SKILL.md") => {
+                &folders[..folders.len() - 1]
+            }
+            _ => return Err("Select a repository, a folder or its SKILL.md file on GitHub".into()),
+        };
         return Ok(GitHubInstallRequest {
             repo,
-            branch: Some(segments[3].to_string()),
-            subdir: Some(segments[4..].join("/")),
+            branch: Some(branch.clone()),
+            subdir: (!selected.is_empty()).then(|| selected.join("/")),
         });
     }
-
-    Err(String::from(
-        "Unsupported GitHub URL. Use a repository URL or a tree URL to a skill folder.",
-    ))
+    Err("Select a repository, a folder or its SKILL.md file on GitHub".into())
 }
 
 fn download_and_extract_repository(
     request: &GitHubInstallRequest,
     temp_root: &Path,
 ) -> Result<DownloadedRepository, String> {
-    fs::create_dir_all(temp_root).map_err(|error| {
-        format!(
-            "Failed to create temp dir '{}': {}",
-            temp_root.display(),
-            error
-        )
-    })?;
-
-    let archive_path = temp_root.join("repo.tar.gz");
-    let extract_root = temp_root.join("extract");
-    fs::create_dir_all(&extract_root).map_err(|error| {
-        format!(
-            "Failed to create extract dir '{}': {}",
-            extract_root.display(),
-            error
-        )
-    })?;
-
-    let client = Client::new();
-    let candidate_branches = request
-        .branch
-        .clone()
-        .map(|branch| vec![branch])
-        .unwrap_or_else(|| vec![String::from("main"), String::from("master")]);
-
-    let mut downloaded_branch: Option<String> = None;
-    for branch in &candidate_branches {
-        let archive_url = format!(
-            "https://codeload.github.com/{}/tar.gz/refs/heads/{}",
-            request.repo, branch
-        );
-
+    let client = Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(180))
+        .build()
+        .map_err(|err| format!("Cannot start GitHub download: {err}"))?;
+    let default_branches = ["main", "master"];
+    let selected;
+    let branches = if let Some(branch) = request.branch.as_deref() {
+        selected = [branch];
+        selected.as_slice()
+    } else {
+        default_branches.as_slice()
+    };
+    for &branch in branches {
+        let mut url =
+            reqwest::Url::parse("https://codeload.github.com/").map_err(|err| err.to_string())?;
+        url.path_segments_mut()
+            .map_err(|_| "Cannot build GitHub link")?
+            .extend(request.repo.split('/'))
+            .extend(["tar.gz", "refs", "heads", branch]);
         let response = client
-            .get(&archive_url)
+            .get(url)
             .header("User-Agent", REQUEST_USER_AGENT)
             .send()
-            .map_err(|error| format!("Failed to download '{}': {}", archive_url, error))?;
-
-        if !response.status().is_success() {
+            .map_err(|err| format!("GitHub download failed: {err}"))?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND && request.branch.is_none() {
             continue;
         }
-
-        let bytes = response
-            .bytes()
-            .map_err(|error| format!("Failed to read archive '{}': {}", archive_url, error))?;
-        let mut file = fs::File::create(&archive_path).map_err(|error| {
-            format!(
-                "Failed to create archive '{}': {}",
-                archive_path.display(),
-                error
-            )
-        })?;
-        file.write_all(&bytes).map_err(|error| {
-            format!(
-                "Failed to write archive '{}': {}",
-                archive_path.display(),
-                error
-            )
-        })?;
-        downloaded_branch = Some(branch.clone());
-        break;
+        let response = response
+            .error_for_status()
+            .map_err(|err| format!("GitHub download failed: {err}"))?;
+        if response
+            .content_length()
+            .is_some_and(|bytes| bytes > archive::DOWNLOAD_LIMIT)
+        {
+            return Err("Repository archive exceeds 512 MiB".to_string());
+        }
+        let repository = archive::extract(response, temp_root, request.subdir.as_deref())
+            .map_err(|err| format!("Cannot read GitHub archive: {err}"))?;
+        return Ok(DownloadedRepository {
+            repository,
+            branch: branch.to_string(),
+        });
     }
-
-    let branch = downloaded_branch
-        .ok_or_else(|| format!("Could not download repository archive for {}", request.repo))?;
-
-    let status = Command::new("tar")
-        .arg("-xzf")
-        .arg(&archive_path)
-        .arg("-C")
-        .arg(&extract_root)
-        .status()
-        .map_err(|error| format!("Failed to extract archive with tar: {}", error))?;
-
-    if !status.success() {
-        return Err(String::from("Failed to extract repository archive"));
-    }
-
-    let repo_root = fs::read_dir(&extract_root)
-        .map_err(|error| {
-            format!(
-                "Failed to inspect extract dir '{}': {}",
-                extract_root.display(),
-                error
-            )
-        })?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .find(|path| path.is_dir())
-        .ok_or_else(|| {
-            String::from("Repository archive did not contain an extracted root directory")
-        })?;
-
-    Ok(DownloadedRepository {
-        root: repo_root,
-        branch,
-    })
+    Err(format!(
+        "No public main or master branch found for {}. Paste the exact GitHub folder link.",
+        request.repo
+    ))
 }
 
 fn market_url_for_skill(repo: &str, skill_id: &str) -> String {
@@ -513,25 +499,24 @@ fn build_recorded_source_url(
     skill_dir: &Path,
 ) -> Result<String, String> {
     let relative = skill_dir
-        .strip_prefix(&download.root)
+        .strip_prefix(&download.repository.root)
         .map_err(|error| format!("Failed to derive relative skill path: {}", error))?;
-    let relative_path = relative.to_string_lossy().replace('\\', "/");
-
-    if relative_path.is_empty() {
-        return Ok(format!(
-            "https://github.com/{}/tree/{}",
-            request.repo, download.branch
-        ));
+    let mut url = reqwest::Url::parse("https://github.com/").map_err(|err| err.to_string())?;
+    {
+        let mut segments = url.path_segments_mut().map_err(|_| "Invalid GitHub link")?;
+        segments
+            .extend(request.repo.split('/'))
+            .push("tree")
+            .push(&download.branch);
+        for part in relative.iter() {
+            segments.push(part.to_str().ok_or("The skill path is not valid UTF-8")?);
+        }
     }
-
-    Ok(format!(
-        "https://github.com/{}/tree/{}/{}",
-        request.repo, download.branch, relative_path
-    ))
+    Ok(url.into())
 }
 
 fn quote_frontmatter_value(value: &str) -> String {
-    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    serde_json::to_string(value).expect("string serialization")
 }
 
 fn upsert_install_metadata(
@@ -565,43 +550,78 @@ fn upsert_install_metadata(
         );
     }
 
-    let mut output = String::from("---\n");
+    let newline = if content
+        .split_once('\n')
+        .is_some_and(|(first, _)| first.ends_with('\r'))
+    {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut output = String::new();
+    if content.starts_with('\u{feff}') {
+        output.push('\u{feff}');
+    }
+    output.push_str("---");
+    output.push_str(newline);
     for line in &frontmatter {
         output.push_str(line);
-        output.push('\n');
+        output.push_str(newline);
     }
-    output.push_str("---\n");
-    output.push_str(&body);
+    output.push_str("---");
+    output.push_str(newline);
+    output.push_str(body);
 
     fs::write(&skill_md_path, output)
         .map_err(|error| format!("Failed to write '{}': {}", skill_md_path.display(), error))
 }
 
-fn split_frontmatter(content: &str) -> (Vec<String>, String) {
-    if let Some(rest) = content.strip_prefix("---\n") {
-        if let Some(end_index) = rest.find("\n---\n") {
-            let frontmatter = rest[..end_index]
-                .lines()
-                .map(|line| line.to_string())
-                .collect::<Vec<_>>();
-            let body = rest[end_index + "\n---\n".len()..].to_string();
-            return (frontmatter, body);
+fn split_frontmatter(content: &str) -> (Vec<String>, &str) {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut lines = content.split_inclusive('\n');
+    let header = lines.next().unwrap_or_default();
+    if header.trim_end() == "---" {
+        let mut offset = header.len();
+        let mut meta = Vec::new();
+        for line in lines {
+            offset += line.len();
+            if line.trim_end() == "---" {
+                return (meta, &content[offset..]);
+            }
+            meta.push(line.trim_end_matches(['\r', '\n']).to_string());
         }
     }
-
-    (Vec::new(), content.to_string())
+    (Vec::new(), content)
 }
 
 fn upsert_frontmatter_key(lines: &mut Vec<String>, key: &str, value: &str) {
-    if let Some(line) = lines
-        .iter_mut()
-        .find(|line| line.trim_start().starts_with(&format!("{}:", key)))
-    {
-        *line = format!("{}: {}", key, value);
-        return;
+    // Do not replace a nested key, for example metadata.source.
+    let prefix = format!("{key}:");
+    let mut replaced = false;
+    lines.retain_mut(|line| {
+        if !line.starts_with(&prefix) {
+            return true;
+        }
+        if replaced {
+            return false;
+        }
+        *line = format!("{key}: {value}");
+        replaced = true;
+        true
+    });
+    if !replaced {
+        lines.push(format!("{key}: {value}"));
     }
+}
 
-    lines.push(format!("{}: {}", key, value));
+fn unique_match<'a>(
+    mut matches: impl Iterator<Item = &'a PathBuf>,
+) -> Result<Option<PathBuf>, String> {
+    let first = matches.next();
+    if matches.next().is_some() {
+        return Err("Several skills match that name. Paste the exact GitHub folder link.".into());
+    }
+    Ok(first.cloned())
 }
 
 fn resolve_skill_directory(
@@ -611,7 +631,7 @@ fn resolve_skill_directory(
 ) -> Result<PathBuf, String> {
     if let Some(relative_subdir) = subdir {
         let candidate = repo_root.join(relative_subdir);
-        if candidate.join("SKILL.md").exists() {
+        if candidate.join("SKILL.md").is_file() {
             return Ok(candidate);
         }
         return Err(format!(
@@ -620,41 +640,33 @@ fn resolve_skill_directory(
         ));
     }
 
-    if repo_root.join("SKILL.md").exists() {
+    let hint = skill_name.map(str::trim).filter(|hint| !hint.is_empty());
+    if hint.is_none() && repo_root.join("SKILL.md").is_file() {
         return Ok(repo_root.to_path_buf());
     }
-
     let mut skill_dirs = collect_skill_directories(repo_root);
-    if let Some(name) = skill_name {
-        if let Some(exact_skills_dir_match) = skill_dirs.iter().find(|path| {
-            path.file_name()
-                .and_then(|value| value.to_str())
-                .map(|value| value == name && is_under_skills_dir(path))
-                .unwrap_or(false)
-        }) {
-            return Ok(exact_skills_dir_match.clone());
+    if let Some(name) = hint {
+        let same_folder = |path: &&PathBuf| path.file_name() == Some(std::ffi::OsStr::new(name));
+        if let Some(path) = unique_match(
+            skill_dirs
+                .iter()
+                .filter(same_folder)
+                .filter(|path| path.strip_prefix(repo_root).is_ok_and(is_under_skills_dir)),
+        )? {
+            return Ok(path);
         }
-
-        if let Some(exact_name_match) = skill_dirs.iter().find(|path| {
-            path.file_name()
-                .and_then(|value| value.to_str())
-                .map(|value| value == name)
-                .unwrap_or(false)
-        }) {
-            return Ok(exact_name_match.clone());
+        if let Some(path) = unique_match(skill_dirs.iter().filter(same_folder))? {
+            return Ok(path);
         }
-
-        if let Some(frontmatter_match) = skill_dirs.iter().find(|path| {
-            read_skill_name(path)
-                .map(|value| value == name)
-                .unwrap_or(false)
-        }) {
-            return Ok(frontmatter_match.clone());
+        if let Some(path) = unique_match(
+            skill_dirs
+                .iter()
+                .filter(|path| read_skill_name(path).as_deref() == Some(name)),
+        )? {
+            return Ok(path);
         }
-
         return Err(format!(
-            "Could not find a skill named '{}' in this repository",
-            name
+            "Could not find a skill named '{name}' in this repository"
         ));
     }
 
@@ -685,31 +697,14 @@ fn is_under_skills_dir(path: &Path) -> bool {
 
 fn read_skill_name(path: &Path) -> Option<String> {
     let content = fs::read_to_string(path.join("SKILL.md")).ok()?;
-    let mut lines = content.lines();
-    if lines.next().map(str::trim) != Some("---") {
-        return None;
-    }
-
-    for line in lines {
-        let trimmed = line.trim();
-        if trimmed == "---" {
-            break;
-        }
-        let (key, value) = trimmed.split_once(':')?;
-        if key.trim() == "name" {
-            return Some(
-                value
-                    .trim()
-                    .trim_matches('"')
-                    .trim_matches('\'')
-                    .to_string(),
-            );
-        }
-    }
-
-    None
+    let (metadata, _) = split_frontmatter(&content);
+    metadata.iter().find_map(|line| {
+        let raw = line.strip_prefix("name:")?.trim();
+        Some(raw.trim_matches(['\'', '"']).to_string())
+    })
 }
 
+#[cfg(test)]
 fn temp_dir(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
         "skill-gate-market-{}-{}",
@@ -724,6 +719,77 @@ fn temp_dir(label: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn market_recognizes_a_shared_link_to_skill_md_and_the_recorded_root_url() {
+        let link = "https://github.com/example/demo/blob/main/skills/%E5%AD%97%E5%B9%95%20Tool/SKILL.md?plain=1#L3";
+        let request = parse_github_install_request(link).unwrap();
+        assert_eq!(request.subdir.as_deref(), Some("skills/字幕 Tool"));
+        assert_eq!(request.branch.as_deref(), Some("main"));
+        let root =
+            parse_github_install_request("https://github.com/example/demo/tree/master").unwrap();
+        assert_eq!(root.branch.as_deref(), Some("master"));
+        assert_eq!(root.subdir, None);
+        assert_eq!(
+            parse_github_install_request("https://github.com/example/demo.git?tab=readme")
+                .unwrap()
+                .repo,
+            "example/demo"
+        );
+    }
+
+    #[test]
+    fn market_requires_an_explicit_selection_when_the_best_matches_are_ambiguous() {
+        let root = temp_dir("disambiguate");
+        for dir in ["first/skills/demo", "second/skills/demo"] {
+            let folder = root.join(dir);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("SKILL.md"), "fixture").unwrap();
+        }
+        assert!(resolve_skill_directory(&root, None, Some("demo")).is_err());
+        assert_eq!(
+            resolve_skill_directory(&root, Some("second/skills/demo"), None).unwrap(),
+            root.join("second/skills/demo")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn market_hint_is_respected_when_the_repository_also_has_a_root_skill() {
+        let root = temp_dir("choose-subskill");
+        let nested = root.join("skills/subskill");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(root.join("SKILL.md"), "---\nname: parent\n---\nParent").unwrap();
+        fs::write(nested.join("SKILL.md"), "---\nname: child\n---\nChild").unwrap();
+        assert_eq!(resolve_skill_directory(&root, None, None).unwrap(), root);
+        assert_eq!(
+            resolve_skill_directory(&root, None, Some("child")).unwrap(),
+            nested
+        );
+        assert_eq!(
+            resolve_skill_directory(&root, None, Some("subskill")).unwrap(),
+            nested
+        );
+        assert!(resolve_skill_directory(&root, None, Some("unknown")).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn market_preserves_existing_crlf_frontmatter_and_nested_source_labels() {
+        let root = temp_dir("crlf");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("SKILL.md");
+        fs::write(&path, "\u{feff}---\r\nname: example\r\nmetadata:\r\n  source: kept\r\nsource: old\r\n---\r\nBody\r\n").unwrap();
+        for _ in 0..2 {
+            upsert_install_metadata(&root, "https://github.com/example/demo", None, None).unwrap();
+        }
+        let installed = fs::read_to_string(&path).unwrap();
+        assert_eq!(installed.matches("---").count(), 2);
+        assert!(installed.contains("  source: kept"));
+        assert!(!installed.contains("source: old"));
+        assert!(installed.ends_with("Body\r\n"));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn market_parse_github_root_url() {

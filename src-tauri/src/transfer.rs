@@ -242,6 +242,15 @@ fn copy_link(root: &Path, src: &Path, dst: &Path) -> io::Result<()> {
     // An internal reference can be preserved without following it during
     // recursion. An offline or external reference needs an owner decision.
     let target = fs::canonicalize(src)?;
+    link_inside_tree(root, src, &target, dst)
+}
+
+pub(crate) fn link_inside_tree(
+    root: &Path,
+    src: &Path,
+    target: &Path,
+    dst: &Path,
+) -> io::Result<()> {
     let inside = target.strip_prefix(root).map_err(|_| {
         io::Error::new(
             ErrorKind::InvalidInput,
