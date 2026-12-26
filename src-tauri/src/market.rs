@@ -5,11 +5,13 @@ use rayon::prelude::*;
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
 const CACHE_TTL_SECS: u64 = 3600;
+const HEADER_LIMIT: usize = 128 * 1024;
 
 const REQUEST_USER_AGENT: &str = "skill-gate/0.1";
 
@@ -526,10 +528,19 @@ fn upsert_install_metadata(
     market_url: Option<&str>,
 ) -> Result<(), String> {
     let skill_md_path = skill_dir.join("SKILL.md");
-    let content = fs::read_to_string(&skill_md_path)
-        .map_err(|error| format!("Failed to read '{}': {}", skill_md_path.display(), error))?;
-
+    // Only the frontmatter changes. Read a few extra bytes so a delimiter
+    // at the boundary cannot be confused with the start of a longer line.
+    let content = scanner::read_text_prefix(&skill_md_path, HEADER_LIMIT + 4)
+        .ok_or("Expected a readable UTF-8 SKILL.md file")?;
     let (mut frontmatter, body) = split_frontmatter(&content);
+    let original = content.trim_start_matches('\u{feff}');
+    let starts_with_header = original
+        .lines()
+        .next()
+        .is_some_and(|line| line.trim_end() == "---");
+    if starts_with_header && (body == original || content.len() - body.len() > HEADER_LIMIT) {
+        return Err("Expected a closing SKILL.md frontmatter delimiter within 128 KiB".into());
+    }
     upsert_frontmatter_key(
         &mut frontmatter,
         "source",
@@ -570,10 +581,41 @@ fn upsert_install_metadata(
     }
     output.push_str("---");
     output.push_str(newline);
-    output.push_str(body);
+    let body_offset = content.len() - body.len();
+    rewrite_downloaded_instructions(&skill_md_path, body_offset as u64, &output)
+        .map_err(|error| format!("Cannot record the install source in SKILL.md: {error}"))
+}
 
-    fs::write(&skill_md_path, output)
-        .map_err(|error| format!("Failed to write '{}': {}", skill_md_path.display(), error))
+fn rewrite_downloaded_instructions(path: &Path, body_offset: u64, header: &str) -> io::Result<()> {
+    let mut original = fs::File::open(path)?;
+    let permissions = original.metadata()?.permissions();
+    original.seek(SeekFrom::Start(body_offset))?;
+    let mut staged =
+        tempfile::NamedTempFile::new_in(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    staged.write_all(header.as_bytes())?;
+    // Validate the entire body without holding a second copy in memory. A
+    // partial Unicode character is carried to the beginning of the next read.
+    let mut buffer = [0; 64 * 1024];
+    let mut carry = 0;
+    loop {
+        let n = original.read(&mut buffer[carry..])?;
+        if n == 0 && carry == 0 {
+            break;
+        }
+        let end = n + carry;
+        let valid = match std::str::from_utf8(&buffer[..end]) {
+            Ok(_) => end,
+            Err(error) if n > 0 && error.error_len().is_none() => error.valid_up_to(),
+            Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
+        };
+        staged.write_all(&buffer[..valid])?;
+        buffer.copy_within(valid..end, 0);
+        carry = end - valid;
+    }
+    drop(original);
+    staged.as_file().set_permissions(permissions)?;
+    staged.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 fn split_frontmatter(content: &str) -> (Vec<String>, &str) {
@@ -598,10 +640,22 @@ fn upsert_frontmatter_key(lines: &mut Vec<String>, key: &str, value: &str) {
     // Do not replace a nested key, for example metadata.source.
     let prefix = format!("{key}:");
     let mut replaced = false;
+    let mut remove_continuation = false;
     lines.retain_mut(|line| {
+        if remove_continuation {
+            if line.trim().is_empty() {
+                return true;
+            }
+            if line.starts_with(char::is_whitespace) {
+                return false;
+            }
+            remove_continuation = false;
+        }
         if !line.starts_with(&prefix) {
             return true;
         }
+        let previous = line[prefix.len()..].trim_start();
+        remove_continuation = previous.is_empty() || previous.starts_with(['|', '>']);
         if replaced {
             return false;
         }
@@ -696,7 +750,7 @@ fn is_under_skills_dir(path: &Path) -> bool {
 }
 
 fn read_skill_name(path: &Path) -> Option<String> {
-    let content = scanner::read_text_prefix(&path.join("SKILL.md"), 128 * 1024)?;
+    let content = scanner::read_text_prefix(&path.join("SKILL.md"), HEADER_LIMIT)?;
     let (metadata, _) = split_frontmatter(&content);
     metadata.iter().find_map(|line| {
         let raw = line.strip_prefix("name:")?.trim();
@@ -789,6 +843,49 @@ mod tests {
         assert!(!installed.contains("source: old"));
         assert!(installed.ends_with("Body\r\n"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn market_replaces_multiline_source_values_without_changing_private_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("SKILL.md");
+        let initial = "---\nsource: |-\n  old repo\n  old branch\nmeta:\n  source: keep\nsource: duplicate\nname: 影片\n---\nOriginal\n";
+        fs::write(&path, initial).unwrap();
+        upsert_install_metadata(root.path(), "next", None, None).unwrap();
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            "---\nsource: \"next\"\nmeta:\n  source: keep\nname: 影片\n---\nOriginal\n"
+        );
+    }
+
+    #[test]
+    fn market_keeps_large_unicode_bodies_complete_including_a_partial_buffer_character() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("SKILL.md");
+        for prefix in ["", "\u{feff}", "---\nname: Test\n---\n"] {
+            let body = "🖥字".repeat(70_000);
+            fs::write(&path, format!("{prefix}{body}")).unwrap();
+            upsert_install_metadata(root.path(), "next", None, None).unwrap();
+            let output = fs::read_to_string(&path).unwrap();
+            assert_eq!(split_frontmatter(&output).1, body);
+            assert_eq!(output.starts_with('\u{feff}'), prefix == "\u{feff}");
+            assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn market_declines_unreadable_or_incomplete_headers_without_rewriting_the_source() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("SKILL.md");
+        let huge = format!("---\ndescription: {}\n---\nBody", "字".repeat(50_000));
+        let mut corrupt = "OK".repeat(125_000).into_bytes();
+        corrupt.push(0xff);
+        for input in [huge.into_bytes(), corrupt] {
+            fs::write(&path, &input).unwrap();
+            assert!(upsert_install_metadata(root.path(), "next", None, None).is_err());
+            assert_eq!(fs::read(&path).unwrap(), input);
+            assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        }
     }
 
     #[test]
